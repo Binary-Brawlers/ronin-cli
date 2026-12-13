@@ -115,6 +115,15 @@ pub struct AgentLoopResult {
     pub sources: Vec<SourceCitation>,
 }
 
+// Dropping a JoinHandle alone would leave the cancellation listener running.
+struct StopTask(tokio::task::JoinHandle<()>);
+
+impl Drop for StopTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub async fn run_agent_loop(
     mut options: AgentLoopOptions,
 ) -> Result<AgentLoopResult, AgentLoopError> {
@@ -193,16 +202,17 @@ pub async fn run_agent_loop(
             max_cost_micro: remaining_cost_micro,
             temperature: options.temperature,
         };
-        let stream = if let Some(id) = resume.take() {
-            options
-                .client
-                .resume_completion(&id, &options.cancel)
-                .await?
+        let completion = if let Some(id) = resume.take() {
+            options.client.resume_completion(&id, &options.cancel).await
         } else {
             options
                 .client
                 .create_completion(request, &options.cancel)
-                .await?
+                .await
+        };
+        let stream = match completion {
+            Ok(stream) => stream,
+            Err(error) => return Err(error),
         };
         emit(
             &options,
@@ -222,16 +232,32 @@ pub async fn run_agent_loop(
         let client = options.client.clone();
         let id = stream.generation_id.clone();
         let cancel = options.cancel.clone();
-        let stop_task = tokio::spawn(async move {
+        let mut stop_task = StopTask(tokio::spawn(async move {
             cancel.cancelled().await;
             let _ = client.stop_generation(&id).await;
-        });
+        }));
         let mut events = stream.events;
         let mut text = String::new();
         let mut calls = Vec::new();
         let mut reason = FinishReason::Complete;
-        while let Some(item) = events.next().await {
-            match item? {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = options.cancel.cancelled() => {
+                    // Allow a brief window to send the stop request even on a stalled stream.
+                    tokio::select! {
+                        _ = &mut stop_task.0 => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    }
+                    break;
+                }
+                item = events.next() => match item {
+                    Some(Ok(event)) => event,
+                    Some(Err(error)) => return Err(error),
+                    None => break,
+                },
+            };
+            match event {
                 GenerationStreamEvent::Delta { text: delta } => {
                     text.push_str(&delta);
                     emit(&options, AgentLoopEvent::Delta(delta));
@@ -293,20 +319,26 @@ pub async fn run_agent_loop(
                 GenerationStreamEvent::ToolResult { .. } => {}
             }
         }
-        stop_task.abort();
+        drop(stop_task);
         if !text.is_empty() {
             final_text = text.clone();
         }
-        if reason == FinishReason::Stopped || options.cancel.is_cancelled() {
-            messages.push(AgentMessage::Assistant {
-                content: text,
-                tool_calls: None,
-            });
-            let why = if options.cancel.is_cancelled() {
-                AgentStopReason::Aborted
-            } else {
-                AgentStopReason::Stopped
-            };
+        let stop_reason = if options.cancel.is_cancelled() {
+            Some(AgentStopReason::Aborted)
+        } else if reason == FinishReason::Stopped {
+            Some(AgentStopReason::Stopped)
+        } else if reason != FinishReason::ToolCalls || calls.is_empty() {
+            Some(AgentStopReason::Complete)
+        } else {
+            None
+        };
+        if let Some(stop_reason) = stop_reason {
+            if !text.is_empty() {
+                messages.push(AgentMessage::Assistant {
+                    content: text,
+                    tool_calls: None,
+                });
+            }
             return Ok(finish(
                 &options,
                 messages,
@@ -315,25 +347,8 @@ pub async fn run_agent_loop(
                 cost,
                 last_usage,
                 context_percent,
-                sources.clone(),
-                why,
-            ));
-        }
-        if reason != FinishReason::ToolCalls || calls.is_empty() {
-            messages.push(AgentMessage::Assistant {
-                content: text,
-                tool_calls: None,
-            });
-            return Ok(finish(
-                &options,
-                messages,
-                final_text,
-                round + 1,
-                cost,
-                last_usage,
-                context_percent,
-                sources.clone(),
-                AgentStopReason::Complete,
+                sources,
+                stop_reason,
             ));
         }
         messages.push(AgentMessage::Assistant {
@@ -370,32 +385,26 @@ pub async fn run_agent_loop(
                 None,
             );
         }
-        if options.max_credits_micro.is_some_and(|cap| cost >= cap) {
-            return Ok(finish(
-                &options,
-                messages,
-                final_text,
-                round + 1,
-                cost,
-                last_usage,
-                context_percent,
-                sources.clone(),
-                AgentStopReason::BudgetExhausted,
-            ));
-        }
-        if context_percent.is_some_and(|p| p >= options.context_limit_ratio) {
-            return Ok(finish(
-                &options,
-                messages,
-                final_text,
-                round + 1,
-                cost,
-                last_usage,
-                context_percent,
-                sources.clone(),
-                AgentStopReason::ContextLimit,
-            ));
-        }
+        let stop_reason = if options.cancel.is_cancelled() {
+            AgentStopReason::Aborted
+        } else if options.max_credits_micro.is_some_and(|cap| cost >= cap) {
+            AgentStopReason::BudgetExhausted
+        } else if context_percent.is_some_and(|p| p >= options.context_limit_ratio) {
+            AgentStopReason::ContextLimit
+        } else {
+            continue;
+        };
+        return Ok(finish(
+            &options,
+            messages,
+            final_text,
+            round + 1,
+            cost,
+            last_usage,
+            context_percent,
+            sources,
+            stop_reason,
+        ));
     }
     Ok(finish(
         &options,
@@ -406,7 +415,11 @@ pub async fn run_agent_loop(
         last_usage,
         context_percent,
         sources,
-        AgentStopReason::MaxRounds,
+        if options.cancel.is_cancelled() {
+            AgentStopReason::Aborted
+        } else {
+            AgentStopReason::MaxRounds
+        },
     ))
 }
 
@@ -416,6 +429,10 @@ async fn execute_call(
     call: &AgentToolCall,
     exclusive_interaction_id: Option<&str>,
 ) -> String {
+    // Both batch loops need a result for every call so it cannot replay on the next prompt.
+    if options.cancel.is_cancelled() {
+        return "Cancelled by user.".into();
+    }
     if exclusive_interaction_id.is_some_and(|id| id != call.id) {
         return serde_json::json!({
             "error": {
@@ -450,7 +467,12 @@ async fn execute_call(
         AgentLoopEvent::ToolStart(call.name.clone(), call.arguments.clone(), call.id.clone()),
     );
     let started = std::time::Instant::now();
-    let result = tool.execute(&args, &options.cancel).await;
+    // Permission prompts and ToolStart callbacks can cancel the current call.
+    let result = if options.cancel.is_cancelled() {
+        ToolResult::error("Tool call aborted.")
+    } else {
+        tool.execute(&args, &options.cancel).await
+    };
     emit(
         options,
         AgentLoopEvent::ToolEnd(

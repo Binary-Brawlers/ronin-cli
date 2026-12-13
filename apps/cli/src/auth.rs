@@ -17,24 +17,61 @@ pub struct CredentialManager {
     http: Client,
     refresh: Arc<Mutex<()>>,
 }
+/// Auth requests are small JSON calls; bound them so a dead network fails fast.
+const AUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl CredentialManager {
     pub fn new(api: impl Into<String>, home: impl Into<PathBuf>) -> Self {
+        let api: String = api.into();
+        let http = match Client::builder()
+            .connect_timeout(AUTH_CONNECT_TIMEOUT)
+            .timeout(AUTH_REQUEST_TIMEOUT)
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => Client::new(),
+        };
         Self {
-            api: api.into(),
+            api: api.trim_end_matches('/').to_string(),
             home: home.into(),
-            http: Client::new(),
+            http,
             refresh: Arc::new(Mutex::new(())),
         }
     }
+
+    /// Signs out. Local and OS-vault credentials are always cleared, even when
+    /// the network is down; revoking the server session is best effort and a
+    /// failure is reported only after the local sign-out has happened.
     pub async fn logout(&self) -> Result<(), ApiError> {
         let creds = load_credentials_for(&self.home, &self.api);
+        let mut remote_result = Ok(());
         if creds.access_token.is_some() {
-            let _ = self
-                .post::<serde_json::Value>("/auth/logout", None::<&()>, self.headers().await?)
-                .await?;
+            remote_result = match self.headers().await {
+                Ok(headers) => {
+                    match self
+                        .post::<serde_json::Value>("/auth/logout", None::<&()>, headers)
+                        .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
         }
         clear_credentials_for(&self.home, &self.api);
-        Ok(())
+        match remote_result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(ApiError {
+                status: error.status,
+                code: "remote_logout_failed".into(),
+                message: format!(
+                    "Signed out locally, but the server session could not be revoked: {}",
+                    error.message
+                ),
+            }),
+        }
     }
     pub fn clear_local_credentials(&self) {
         clear_credentials_for(&self.home, &self.api);
@@ -87,39 +124,57 @@ impl CredentialManager {
 #[async_trait]
 impl HeaderProvider for CredentialManager {
     async fn headers(&self) -> Result<HashMap<String, String>, ApiError> {
-        let mut creds = load_credentials_for(&self.home, &self.api);
-        if let (Some(access), Some(refresh)) =
-            (creds.access_token.clone(), creds.refresh_token.clone())
-        {
-            let expiry = creds.expires_at.or_else(|| access_token_expiry(&access));
-            if expiry.is_some_and(|e| e <= Utc::now().timestamp() + 60) {
-                let _guard = self.refresh.lock().await;
-                creds = load_credentials_for(&self.home, &self.api);
-                let expiry = creds
-                    .expires_at
-                    .or_else(|| creds.access_token.as_deref().and_then(access_token_expiry));
-                if expiry.is_some_and(|e| e <= Utc::now().timestamp() + 60) {
-                    #[derive(Serialize)]
-                    struct Body<'a> {
-                        #[serde(rename = "refreshToken")]
-                        refresh_token: &'a str,
-                    }
-                    let tokens: TokenResponse = self
-                        .post(
-                            "/auth/refresh",
-                            Some(&Body {
-                                refresh_token: &refresh,
-                            }),
-                            HashMap::new(),
-                        )
-                        .await?;
-                    creds = credentials(&tokens);
-                    save_credentials_for(&self.home, &self.api, &creds).map_err(io_error)?;
-                }
-            }
+        let creds = load_credentials_for(&self.home, &self.api);
+        if !needs_refresh(&creds, Utc::now().timestamp()) {
+            return Ok(auth_headers(&creds));
         }
-        Ok(auth_headers(&creds))
+        let _guard = self.refresh.lock().await;
+        // Another task may have refreshed (and rotated the refresh token) while
+        // we waited, so everything below uses the reloaded credentials.
+        let creds = load_credentials_for(&self.home, &self.api);
+        if !needs_refresh(&creds, Utc::now().timestamp()) {
+            return Ok(auth_headers(&creds));
+        }
+        let refresh_token = match creds.refresh_token.as_deref() {
+            Some(token) => token.to_string(),
+            None => return Ok(auth_headers(&creds)),
+        };
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "refreshToken")]
+            refresh_token: &'a str,
+        }
+        let tokens: TokenResponse = match self
+            .post(
+                "/auth/refresh",
+                Some(&Body {
+                    refresh_token: &refresh_token,
+                }),
+                HashMap::new(),
+            )
+            .await
+        {
+            Ok(tokens) => tokens,
+            Err(error) => return Err(error),
+        };
+        let refreshed = credentials(&tokens);
+        if let Err(error) = save_credentials_for(&self.home, &self.api, &refreshed) {
+            return Err(io_error(error));
+        }
+        Ok(auth_headers(&refreshed))
     }
+}
+
+/// Whether OAuth credentials expire within the next minute and can be refreshed.
+fn needs_refresh(creds: &Credentials, now: i64) -> bool {
+    let (Some(access), Some(_)) = (&creds.access_token, &creds.refresh_token) else {
+        return false;
+    };
+    let expiry = match creds.expires_at {
+        Some(expiry) => Some(expiry),
+        None => access_token_expiry(access),
+    };
+    expiry.is_some_and(|expiry| expiry <= now + 60)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -142,6 +197,9 @@ struct User {
 struct TokenResponse {
     access_token: String,
     refresh_token: String,
+    /// Lifetime in seconds; used when the access token is opaque (not a JWT).
+    #[serde(default)]
+    expires_in: Option<i64>,
     user: User,
 }
 
@@ -275,10 +333,16 @@ pub async fn begin_device_login(
     })
 }
 fn credentials(t: &TokenResponse) -> Credentials {
+    let expires_at = match access_token_expiry(&t.access_token) {
+        Some(expiry) => Some(expiry),
+        None => t
+            .expires_in
+            .map(|seconds| Utc::now().timestamp().saturating_add(seconds)),
+    };
     Credentials {
         access_token: Some(t.access_token.clone()),
         refresh_token: Some(t.refresh_token.clone()),
-        expires_at: access_token_expiry(&t.access_token),
+        expires_at,
         dev_user_id: None,
     }
 }
@@ -343,5 +407,171 @@ mod tests {
         assert!(!serde_json::to_string(&info)
             .unwrap()
             .contains("private-device-code"));
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        }
+    }
+
+    /// Reads one full HTTP request (headers plus `content-length` body).
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            data.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end].lines().find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                });
+                let length = match length {
+                    Some(length) => length,
+                    None => 0,
+                };
+                if data.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    /// Serves one JSON response and returns the base URL plus the raw request.
+    fn serve_once(body: String) -> (String, std::thread::JoinHandle<String>) {
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) => panic!("bind: {error}"),
+        };
+        let address = match listener.local_addr() {
+            Ok(address) => address,
+            Err(error) => panic!("address: {error}"),
+        };
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) => panic!("accept: {error}"),
+            };
+            let request = read_request(&mut stream);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            request
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    fn expiring(refresh_token: &str) -> Credentials {
+        Credentials {
+            access_token: Some("expired-access".into()),
+            refresh_token: Some(refresh_token.into()),
+            expires_at: Some(1),
+            dev_user_id: None,
+        }
+    }
+
+    #[test]
+    fn manager_strips_trailing_slashes_from_api_url() {
+        let home = temp_dir();
+        let manager = CredentialManager::new("https://api.example//", home.path());
+        assert_eq!(manager.api, "https://api.example");
+    }
+
+    #[test]
+    fn needs_refresh_only_for_expiring_refreshable_tokens() {
+        let now = 1_000_000;
+        assert!(needs_refresh(&expiring("r"), now));
+        let fresh = Credentials {
+            expires_at: Some(now + 3600),
+            ..expiring("r")
+        };
+        assert!(!needs_refresh(&fresh, now));
+        let no_refresh = Credentials {
+            refresh_token: None,
+            ..expiring("r")
+        };
+        assert!(!needs_refresh(&no_refresh, now));
+        // Opaque token with no known expiry is never refreshed speculatively.
+        let opaque = Credentials {
+            expires_at: None,
+            ..expiring("r")
+        };
+        assert!(!needs_refresh(&opaque, now));
+    }
+
+    #[tokio::test]
+    async fn refresh_uses_the_token_reloaded_under_the_lock_and_records_expires_in() {
+        let home = temp_dir();
+        let body = serde_json::json!({
+            "access_token": "opaque-new-access",
+            "refresh_token": "rotated-refresh",
+            "expires_in": 3600,
+            "user": {"email": "dev@example.com"}
+        })
+        .to_string();
+        let (api, server) = serve_once(body);
+        let manager = CredentialManager::new(format!("{api}/"), home.path());
+        assert!(save_credentials_for(home.path(), &manager.api, &expiring("stale")).is_ok());
+
+        let guard = manager.refresh.lock().await;
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move { task_manager.headers().await });
+        // Let the task read the stale credentials and block on the lock.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A concurrent refresher rotates the refresh token while holding the lock.
+        assert!(save_credentials_for(home.path(), &manager.api, &expiring("fresh")).is_ok());
+        drop(guard);
+
+        let headers = match task.await {
+            Ok(Ok(headers)) => headers,
+            Ok(Err(error)) => panic!("headers: {error}"),
+            Err(error) => panic!("join: {error}"),
+        };
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer opaque-new-access")
+        );
+        let request = match server.join() {
+            Ok(request) => request,
+            Err(_) => panic!("server thread panicked"),
+        };
+        assert!(request.starts_with("POST /auth/refresh "), "{request}");
+        assert!(request.contains("\"refreshToken\":\"fresh\""), "{request}");
+        let saved = load_credentials_for(home.path(), &manager.api);
+        assert_eq!(saved.refresh_token.as_deref(), Some("rotated-refresh"));
+        let now = Utc::now().timestamp();
+        assert!(saved
+            .expires_at
+            .is_some_and(|expiry| expiry > now + 3500 && expiry <= now + 3600));
+    }
+
+    #[tokio::test]
+    async fn logout_clears_local_credentials_when_offline() {
+        let home = temp_dir();
+        // Reserve a port, then close it so every request is refused.
+        let address = match TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) {
+            Ok(address) => address,
+            Err(error) => panic!("bind: {error}"),
+        };
+        let manager = CredentialManager::new(format!("http://{address}"), home.path());
+        assert!(save_credentials_for(home.path(), &manager.api, &expiring("refresh")).is_ok());
+        match manager.logout().await {
+            Ok(()) => panic!("offline logout should report the failed remote revoke"),
+            Err(error) => assert_eq!(error.code, "remote_logout_failed"),
+        }
+        let after = load_credentials_for(home.path(), &manager.api);
+        assert!(after.access_token.is_none());
+        assert!(after.refresh_token.is_none());
     }
 }

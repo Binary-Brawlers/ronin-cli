@@ -15,6 +15,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RESULT_CHARS: usize = 30_000;
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 const SHELL_WARNING: &str = "Warning: the shell is shallowly contained. Commands start inside the workspace but can access paths outside it.";
@@ -26,9 +27,10 @@ pub struct WorkspacePolicy {
 
 impl WorkspacePolicy {
     pub fn new(cwd: impl AsRef<Path>) -> Result<Self, String> {
-        Ok(Self {
-            root: fs::canonicalize(cwd).map_err(|e| e.to_string())?,
-        })
+        match fs::canonicalize(cwd) {
+            Ok(root) => Ok(Self { root }),
+            Err(error) => Err(error.to_string()),
+        }
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -38,19 +40,29 @@ impl WorkspacePolicy {
         value: &str,
         directory: bool,
     ) -> Result<(PathBuf, String), String> {
-        if secret_path(value) {
+        let candidate = self.root.join(value);
+        let raw = match candidate.strip_prefix(&self.root) {
+            Ok(path) => path,
+            Err(_) => return Err("Path escapes the workspace.".into()),
+        };
+        if secret_path(&raw.to_string_lossy()) {
             return Err("Secret or protected files cannot be accessed.".into());
         }
-        let candidate = if Path::new(value).is_absolute() {
-            PathBuf::from(value)
-        } else {
-            self.root.join(value)
+        let actual = match fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(error) => return Err(error.to_string()),
         };
-        let actual = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
-        if !actual.starts_with(&self.root) {
-            return Err("Path escapes the workspace.".into());
+        let resolved = match actual.strip_prefix(&self.root) {
+            Ok(path) => path,
+            Err(_) => return Err("Path escapes the workspace.".into()),
+        };
+        if secret_path(&resolved.to_string_lossy()) {
+            return Err("Secret or protected files cannot be accessed.".into());
         }
-        let meta = fs::metadata(&actual).map_err(|e| e.to_string())?;
+        let meta = match fs::metadata(&actual) {
+            Ok(meta) => meta,
+            Err(error) => return Err(error.to_string()),
+        };
         if directory != meta.is_dir() {
             return Err(if directory {
                 "Expected a directory."
@@ -65,40 +77,52 @@ impl WorkspacePolicy {
         Ok((actual.clone(), relative(&self.root, &actual)))
     }
     pub fn resolve_write(&self, value: &str) -> Result<(PathBuf, String), String> {
-        if value.trim().is_empty() || secret_path(value) {
-            return Err("Secret, protected, or empty paths cannot be written.".into());
+        match self.validate_write_path(value) {
+            Ok((candidate, _)) if self.is_ignored(&candidate) => {
+                Err("Path is ignored by .gitignore or .roninignore.".into())
+            }
+            result => result,
         }
+    }
+
+    /// Undo still enforces path safety even when ignore rules have changed.
+    fn validate_write_path(&self, value: &str) -> Result<(PathBuf, String), String> {
         let path = Path::new(value);
         if path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err("Path traversal is not allowed.".into());
         }
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
+        let candidate = self.root.join(path);
+        let relative_path = match candidate.strip_prefix(&self.root) {
+            Ok(path) => path,
+            Err(_) => return Err("Path escapes the workspace.".into()),
         };
-        let relative_path = candidate
-            .strip_prefix(&self.root)
-            .map_err(|_| "Path escapes the workspace.")?
-            .to_path_buf();
+        if value.trim().is_empty() || secret_path(&relative_path.to_string_lossy()) {
+            return Err("Secret, protected, or empty paths cannot be written.".into());
+        }
         let mut cursor = self.root.clone();
         for part in relative_path.components() {
             cursor.push(part);
-            if cursor.exists()
-                && fs::symlink_metadata(&cursor)
-                    .map_err(|e| e.to_string())?
-                    .file_type()
-                    .is_symlink()
-            {
-                return Err("Traversal through symlinks is not allowed for writes.".into());
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err("Traversal through symlinks is not allowed for writes.".into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
             }
         }
-        if self.is_ignored(&candidate) {
-            return Err("Path is ignored by .gitignore or .roninignore.".into());
-        }
-        Ok((candidate.clone(), relative(&self.root, &candidate)))
+        let name = relative(&self.root, &candidate);
+        Ok((candidate, name))
     }
     fn is_ignored(&self, path: &Path) -> bool {
+        self.ignore_rules().is_some_and(|rules| {
+            rules
+                .matched_path_or_any_parents(path, path.is_dir())
+                .is_ignore()
+        })
+    }
+
+    fn ignore_rules(&self) -> Option<ignore::gitignore::Gitignore> {
         let mut patterns = ignore::gitignore::GitignoreBuilder::new(&self.root);
         let mut walker = WalkBuilder::new(&self.root);
         walker
@@ -116,16 +140,15 @@ impl WorkspacePolicy {
                 let _ = patterns.add(entry.path());
             }
         }
-        patterns.build().is_ok_and(|rules| {
-            rules
-                .matched_path_or_any_parents(path, path.is_dir())
-                .is_ignore()
-        })
+        patterns.build().ok()
     }
 }
 
 pub fn create_read_only_tools(cwd: impl AsRef<Path>) -> Result<Vec<DynTool>, String> {
-    let policy = Arc::new(WorkspacePolicy::new(cwd)?);
+    let policy = match WorkspacePolicy::new(cwd) {
+        Ok(policy) => Arc::new(policy),
+        Err(error) => return Err(error),
+    };
     Ok(vec![
         Arc::new(ReadFile(policy.clone())),
         Arc::new(ListDir(policy.clone())),
@@ -134,7 +157,10 @@ pub fn create_read_only_tools(cwd: impl AsRef<Path>) -> Result<Vec<DynTool>, Str
     ])
 }
 pub fn create_mutation_tools(cwd: impl AsRef<Path>) -> Result<Vec<DynTool>, String> {
-    let policy = Arc::new(WorkspacePolicy::new(cwd)?);
+    let policy = match WorkspacePolicy::new(cwd) {
+        Ok(policy) => Arc::new(policy),
+        Err(error) => return Err(error),
+    };
     Ok(vec![
         Arc::new(Mutation::new(policy.clone(), MutationKind::Write)),
         Arc::new(Mutation::new(policy.clone(), MutationKind::Edit)),
@@ -142,7 +168,19 @@ pub fn create_mutation_tools(cwd: impl AsRef<Path>) -> Result<Vec<DynTool>, Stri
     ])
 }
 pub fn create_bash_tool(cwd: impl AsRef<Path>) -> Result<DynTool, String> {
-    Ok(Arc::new(Bash(Arc::new(WorkspacePolicy::new(cwd)?))))
+    match WorkspacePolicy::new(cwd) {
+        Ok(policy) => Ok(Arc::new(Bash(Arc::new(policy)))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Keep synchronous filesystem traversal and text processing off async workers.
+async fn run_read(read: impl FnOnce() -> Result<String, String> + Send + 'static) -> ToolResult {
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(text)) => ToolResult::ok(text),
+        Ok(Err(error)) => ToolResult::error(error),
+        Err(error) => ToolResult::error(format!("Workspace read failed: {error}")),
+    }
 }
 
 struct ReadFile(Arc<WorkspacePolicy>);
@@ -159,21 +197,43 @@ impl AgentTool for ReadFile {
         AgentToolKind::Read
     }
     async fn execute(&self, args: &Value, _: &CancellationToken) -> ToolResult {
-        let run = || -> Result<String, String> {
-            let path = string(args, "path")?;
-            let offset = integer(args, "offset", 1, 1, usize::MAX)?;
-            let limit = integer(args, "limit", 200, 1, 1000)?;
-            let (abs, rel) = self.0.resolve_existing(path, false)?;
-            let meta = fs::metadata(&abs).map_err(|e| e.to_string())?;
+        let policy = self.0.clone();
+        let args = args.clone();
+        run_read(move || {
+            let path = match string(&args, "path") {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
+            let offset = match integer(&args, "offset", 1, 1, usize::MAX) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
+            let limit = match integer(&args, "limit", 200, 1, 1000) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
+            let (abs, rel) = match policy.resolve_existing(path, false) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
+            let meta = match fs::metadata(&abs) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
             if meta.len() > MAX_FILE_BYTES {
                 return Err("File exceeds the 5 MiB read limit.".into());
             }
-            let bytes = fs::read(abs).map_err(|e| e.to_string())?;
+            let bytes = match fs::read(abs) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
             if bytes.contains(&0) {
                 return Err("Binary files cannot be returned by read_file.".into());
             }
-            let text =
-                String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8.".to_string())?;
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => return Err("File is not valid UTF-8.".into()),
+            };
             if let Some(s) = detect_secret(&text) {
                 return Err(format!(
                     "File content was withheld because it resembles a {s}."
@@ -203,8 +263,8 @@ impl AgentTool for ReadFile {
                 "{rel} (lines {offset}-{end} of {})\n{body}{more}",
                 lines.len()
             )))
-        };
-        result(run())
+        })
+        .await
     }
 }
 
@@ -222,17 +282,39 @@ impl AgentTool for ListDir {
         AgentToolKind::Read
     }
     async fn execute(&self, args: &Value, _: &CancellationToken) -> ToolResult {
-        let run = || -> Result<String, String> {
-            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let (abs, rel) = self.0.resolve_existing(path, true)?;
+        let policy = self.0.clone();
+        let args = args.clone();
+        run_read(move || {
+            let path = directory_arg(&args, "path");
+            let (abs, rel) = match policy.resolve_existing(path, true) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
             let mut names = Vec::new();
-            for entry in fs::read_dir(abs).map_err(|e| e.to_string())? {
-                let e = entry.map_err(|e| e.to_string())?;
+            let entries = match fs::read_dir(abs) {
+                Ok(value) => value,
+                Err(error) => return Err(error.to_string()),
+            };
+            let rules = policy.ignore_rules();
+            for entry in entries {
+                let e = match entry {
+                    Ok(value) => value,
+                    Err(error) => return Err(error.to_string()),
+                };
                 let p = e.path();
-                if secret_path(&p.to_string_lossy()) || self.0.is_ignored(&p) {
+                if secret_path(&relative(policy.root(), &p))
+                    || rules.as_ref().is_some_and(|rules| {
+                        rules
+                            .matched_path_or_any_parents(&p, p.is_dir())
+                            .is_ignore()
+                    })
+                {
                     continue;
                 }
-                let ft = e.file_type().map_err(|e| e.to_string())?;
+                let ft = match e.file_type() {
+                    Ok(value) => value,
+                    Err(error) => return Err(error.to_string()),
+                };
                 let suffix = if ft.is_dir() {
                     "/"
                 } else if ft.is_symlink() {
@@ -248,8 +330,8 @@ impl AgentTool for ListDir {
                 if rel.is_empty() { "." } else { &rel },
                 names.join("\n")
             )))
-        };
-        result(run())
+        })
+        .await
     }
 }
 
@@ -267,34 +349,39 @@ impl AgentTool for Glob {
         AgentToolKind::Read
     }
     async fn execute(&self, args: &Value, _: &CancellationToken) -> ToolResult {
-        let pattern = match string(args, "pattern") {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e),
-        };
-        let matcher = match ignore::overrides::OverrideBuilder::new(self.0.root())
-            .add(pattern)
-            .and_then(|b| b.build())
-        {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e.to_string()),
-        };
-        let mut b = WalkBuilder::new(self.0.root());
-        b.hidden(false)
-            .add_custom_ignore_filename(".roninignore")
-            .overrides(matcher);
-        let mut out: Vec<_> = b
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .map(|e| relative(self.0.root(), e.path()))
-            .filter(|p| !secret_path(p))
-            .collect();
-        out.sort();
-        ToolResult::ok(truncate(if out.is_empty() {
-            "No files matched.".into()
-        } else {
-            out.join("\n")
-        }))
+        let policy = self.0.clone();
+        let args = args.clone();
+        run_read(move || {
+            let pattern = match string(&args, "pattern") {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let matcher = match ignore::overrides::OverrideBuilder::new(policy.root())
+                .add(pattern)
+                .and_then(|b| b.build())
+            {
+                Ok(v) => v,
+                Err(e) => return Err(e.to_string()),
+            };
+            let mut b = WalkBuilder::new(policy.root());
+            b.hidden(false)
+                .add_custom_ignore_filename(".roninignore")
+                .overrides(matcher);
+            let mut out: Vec<_> = b
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .map(|e| relative(policy.root(), e.path()))
+                .filter(|p| !secret_path(p))
+                .collect();
+            out.sort();
+            Ok(truncate(if out.is_empty() {
+                "No files matched.".into()
+            } else {
+                out.join("\n")
+            }))
+        })
+        .await
     }
 }
 
@@ -312,64 +399,66 @@ impl AgentTool for Grep {
         AgentToolKind::Read
     }
     async fn execute(&self, args: &Value, cancel: &CancellationToken) -> ToolResult {
-        let pattern = match string(args, "pattern") {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e),
-        };
-        let source = if args
-            .get("ignore_case")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            format!("(?i){pattern}")
-        } else {
-            pattern.into()
-        };
-        let re = match Regex::new(&source) {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e.to_string()),
-        };
-        let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let (abs, _) = match self.0.resolve_existing(path, true) {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e),
-        };
-        let mut b = WalkBuilder::new(abs);
-        b.hidden(false).add_custom_ignore_filename(".roninignore");
-        let mut out = Vec::new();
-        for e in b.build().filter_map(Result::ok) {
-            if cancel.is_cancelled() {
-                return ToolResult::error("grep aborted.");
-            }
-            if !e.file_type().is_some_and(|t| t.is_file())
-                || secret_path(&e.path().to_string_lossy())
-            {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(e.path()) {
-                for (i, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        out.push(format!(
-                            "{}:{}:{}",
-                            relative(self.0.root(), e.path()),
-                            i + 1,
-                            line
-                        ));
-                        if out.len() >= 1000 {
-                            break;
+        let policy = self.0.clone();
+        let args = args.clone();
+        let cancel = cancel.clone();
+        run_read(move || {
+            let pattern = match string(&args, "pattern") {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let source = if args.get("ignore_case").and_then(Value::as_bool) == Some(true) {
+                format!("(?i){pattern}")
+            } else {
+                pattern.into()
+            };
+            let re = match Regex::new(&source) {
+                Ok(v) => v,
+                Err(e) => return Err(e.to_string()),
+            };
+            let path = directory_arg(&args, "path");
+            let (abs, _) = match policy.resolve_existing(path, true) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let mut b = WalkBuilder::new(abs);
+            b.hidden(false).add_custom_ignore_filename(".roninignore");
+            let mut out = Vec::new();
+            for e in b.build().filter_map(Result::ok) {
+                if cancel.is_cancelled() {
+                    return Err("grep aborted.".into());
+                }
+                if !e.file_type().is_some_and(|t| t.is_file())
+                    || secret_path(&relative(policy.root(), e.path()))
+                {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(e.path()) {
+                    for (i, line) in text.lines().enumerate() {
+                        if re.is_match(line) {
+                            out.push(format!(
+                                "{}:{}:{}",
+                                relative(policy.root(), e.path()),
+                                i + 1,
+                                line
+                            ));
+                            if out.len() >= 1000 {
+                                break;
+                            }
                         }
                     }
                 }
+                if out.len() >= 1000 {
+                    break;
+                }
             }
-            if out.len() >= 1000 {
-                break;
-            }
-        }
-        ToolResult::ok(truncate(if out.is_empty() {
-            "No matches found.".into()
-        } else {
-            out.join("\n")
-        }))
+            Ok(truncate(if out.is_empty() {
+                "No matches found.".into()
+            } else {
+                out.join("\n")
+            }))
+        })
+        .await
     }
 }
 
@@ -394,37 +483,41 @@ impl Mutation {
             MutationKind::MultiEdit => "multi_edit",
         }
     }
-    fn plan(
-        &self,
-        args: &Value,
-    ) -> Result<(PathBuf, String, Option<String>, String, String), String> {
-        let path = string(args, "path")?;
-        let (abs, rel) = self.policy.resolve_write(path)?;
-        let before = if abs.exists() {
-            Some(fs::read_to_string(&abs).map_err(|e| e.to_string())?)
-        } else {
-            None
+    fn plan(&self, args: &Value) -> Result<(PathBuf, FileChange, String), String> {
+        let path = match string(args, "path") {
+            Ok(path) => path,
+            Err(error) => return Err(format!("{}: {error}", self.name())),
         };
-        let before_text = before.as_deref().unwrap_or_default();
+        let (abs, rel) = match self.policy.resolve_write(path) {
+            Ok(target) => target,
+            Err(error) => return Err(format!("{}: {error}", self.name())),
+        };
+        let before = match fs::read_to_string(&abs) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        let before_text = original_text(&before);
         let after = match self.kind {
-            MutationKind::Write => string(args, "content")?.to_string(),
-            MutationKind::Edit => replace_once(
-                before_text,
-                string(args, "old_string")?,
-                string(args, "new_string")?,
-            )?,
+            MutationKind::Write => match args.get("content").and_then(Value::as_str) {
+                Some(content) => content.to_owned(),
+                None => return Err("content must be a string.".into()),
+            },
+            MutationKind::Edit => match replace_once(before_text, args) {
+                Ok(text) => text,
+                Err(error) => return Err(format!("edit_file: {error}")),
+            },
             MutationKind::MultiEdit => {
-                let edits = args
-                    .get("edits")
-                    .and_then(Value::as_array)
-                    .ok_or("edits must contain between 1 and 100 replacements.")?;
-                if edits.is_empty() || edits.len() > 100 {
-                    return Err("edits must contain between 1 and 100 replacements.".into());
-                }
+                let edits = match args.get("edits").and_then(Value::as_array) {
+                    Some(edits) if (1..=100).contains(&edits.len()) => edits,
+                    _ => return Err("edits must contain between 1 and 100 replacements.".into()),
+                };
                 let mut value = before_text.to_string();
-                for (index, e) in edits.iter().enumerate() {
-                    value = replace_once(&value, string(e, "old_string")?, string(e, "new_string")?)
-                        .map_err(|x| format!("Edit {}: {x}", index + 1))?
+                for (index, edit) in edits.iter().enumerate() {
+                    value = match replace_once(&value, edit) {
+                        Ok(text) => text,
+                        Err(error) => return Err(format!("Edit {}: {error}", index + 1)),
+                    };
                 }
                 value
             }
@@ -438,7 +531,15 @@ impl Mutation {
             .unified_diff()
             .header(&format!("a/{rel}"), &format!("b/{rel}"))
             .to_string();
-        Ok((abs, rel, before, after, diff))
+        Ok((
+            abs,
+            FileChange {
+                path: rel,
+                before,
+                after,
+            },
+            diff,
+        ))
     }
 }
 #[async_trait]
@@ -464,60 +565,79 @@ impl AgentTool for Mutation {
         &self,
         args: &Value,
     ) -> Result<Option<ToolPermissionDescription>, String> {
-        let (_, rel, _, _, preview) = self.plan(args)?;
+        let (_, change, preview) = match self.plan(args) {
+            Ok(plan) => plan,
+            Err(error) => return Err(error),
+        };
         Ok(Some(ToolPermissionDescription {
-            summary: format!("{} will modify {rel}", self.name()),
+            summary: format!("{} will modify {}", self.name(), change.path),
             preview: Some(preview),
             persistence_key: self.name().into(),
             warning: None,
         }))
     }
     async fn execute(&self, args: &Value, _: &CancellationToken) -> ToolResult {
-        let run = || -> Result<(String, String, Option<String>, String), String> {
-            let (abs, rel, before, after, _) = self.plan(args)?;
-            let prior_permissions = fs::metadata(&abs).ok().map(|meta| meta.permissions());
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?
-            }
-            let mut tmp = tempfile::NamedTempFile::new_in(abs.parent().unwrap())
-                .map_err(|e| e.to_string())?;
-            tmp.write_all(after.as_bytes()).map_err(|e| e.to_string())?;
-            if let Some(permissions) = prior_permissions {
-                tmp.as_file()
-                    .set_permissions(permissions)
-                    .map_err(|e| e.to_string())?;
-            }
-            tmp.persist(&abs).map_err(|e| e.to_string())?;
-            Ok((
-                format!("{} updated {rel}.", self.name()),
-                rel,
-                before,
-                after,
-            ))
+        let (path, change, _) = match self.plan(args) {
+            Ok(plan) => plan,
+            Err(error) => return ToolResult::error(error),
         };
-        match run() {
-            Ok((message, path, before, after)) => {
-                let undo_bytes = before.as_ref().map_or(0, String::len) + after.len();
-                let file_changes = (undo_bytes <= MAX_UNDO_BYTES)
-                    .then(|| crate::FileChange {
-                        path: path.clone(),
-                        before,
-                        after,
-                    })
-                    .into_iter()
-                    .collect();
-                ToolResult {
-                    result: message,
-                    is_error: false,
-                    metadata: crate::ToolResultMetadata {
-                        affected_paths: vec![path],
-                        file_changes,
-                        ..Default::default()
-                    },
-                }
+        if let Some(parent) = path.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return ToolResult::error(error.to_string());
             }
-            Err(error) => ToolResult::error(error),
         }
+        if let Err(error) = write_atomic(&path, &change.after) {
+            return ToolResult::error(error);
+        }
+        let undo_bytes = change.before.as_ref().map_or(0, String::len) + change.after.len();
+        ToolResult {
+            result: format!("{} updated {}.", self.name(), change.path),
+            is_error: false,
+            metadata: ToolResultMetadata {
+                affected_paths: vec![change.path.clone()],
+                file_changes: if undo_bytes <= MAX_UNDO_BYTES {
+                    vec![change]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// Replace the target only after the complete contents and permissions are ready.
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(parent) => parent,
+        None => return Err("Target has no parent directory.".into()),
+    };
+    let mut temp = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(temp) => temp,
+        Err(error) => return Err(error.to_string()),
+    };
+    if let Err(error) = temp.write_all(content.as_bytes()) {
+        return Err(error.to_string());
+    }
+    match fs::metadata(path) {
+        Ok(meta) => {
+            if let Err(error) = temp.as_file().set_permissions(meta.permissions()) {
+                return Err(error.to_string());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn original_text(before: &Option<String>) -> &str {
+    match before {
+        Some(text) => text,
+        None => "",
     }
 }
 
@@ -525,7 +645,7 @@ pub fn diff_file_changes(changes: &[crate::FileChange]) -> String {
     changes
         .iter()
         .map(|change| {
-            TextDiff::from_lines(change.before.as_deref().unwrap_or_default(), &change.after)
+            TextDiff::from_lines(original_text(&change.before), &change.after)
                 .unified_diff()
                 .header(&format!("a/{}", change.path), &format!("b/{}", change.path))
                 .to_string()
@@ -554,47 +674,50 @@ pub fn undo_file_changes(
     cwd: impl AsRef<Path>,
     changes: &[crate::FileChange],
 ) -> Result<Vec<String>, UndoFileChangesError> {
-    let policy = WorkspacePolicy::new(cwd)?;
-    let mut plans = Vec::with_capacity(changes.len());
+    let policy = match WorkspacePolicy::new(cwd) {
+        Ok(policy) => policy,
+        Err(error) => return Err(error.into()),
+    };
+    // Validate every final state before writing. Earlier edits must form a continuous chain.
+    let mut plans: Vec<(PathBuf, String, Option<&str>)> = Vec::new();
+    let mut indices = std::collections::HashMap::<PathBuf, usize>::new();
     for change in changes.iter().rev() {
-        let (path, relative) = policy.resolve_write(&change.path)?;
-        let current = fs::read_to_string(&path).map_err(|error| {
-            UndoFileChangesError::from(format!(
-                "Cannot undo {relative}: current file could not be read: {error}"
-            ))
-        })?;
-        if current != change.after {
-            return Err(UndoFileChangesError::from(format!(
-                "Cannot undo {relative} because it changed after Ronin's edit."
-            )));
+        let (path, relative) = match policy.validate_write_path(&change.path) {
+            Ok(target) => target,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(&index) = indices.get(&path) {
+            let (_, _, before) = &mut plans[index];
+            if *before != Some(change.after.as_str()) {
+                return Err(format!("Cannot undo {relative}: file changed between edits.").into());
+            }
+            *before = change.before.as_deref();
+            continue;
         }
-        plans.push((path, relative, change.before.clone()));
+        let current = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                return Err(format!(
+                    "Cannot undo {relative}: current file could not be read: {error}"
+                )
+                .into())
+            }
+        };
+        if current != change.after {
+            return Err(
+                format!("Cannot undo {relative} because it changed after Ronin's edit.").into(),
+            );
+        }
+        indices.insert(path.clone(), plans.len());
+        plans.push((path, relative, change.before.as_deref()));
     }
     let mut restored = Vec::with_capacity(plans.len());
     for (path, relative, before) in plans {
-        let apply = || -> Result<(), String> {
-            match before {
-                Some(content) => {
-                    let permissions = fs::metadata(&path).ok().map(|meta| meta.permissions());
-                    let mut temp = tempfile::NamedTempFile::new_in(
-                        path.parent()
-                            .ok_or_else(|| "Undo target has no parent directory.".to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    temp.write_all(content.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                    if let Some(permissions) = permissions {
-                        temp.as_file()
-                            .set_permissions(permissions)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    temp.persist(&path).map_err(|error| error.to_string())?;
-                }
-                None => fs::remove_file(&path).map_err(|error| error.to_string())?,
-            }
-            Ok(())
+        let applied = match before {
+            Some(content) => write_atomic(&path, content),
+            None => fs::remove_file(&path).map_err(|error| error.to_string()),
         };
-        if let Err(error) = apply() {
+        if let Err(error) = applied {
             let completed = if restored.is_empty() {
                 "none".to_string()
             } else {
@@ -610,6 +733,55 @@ pub fn undo_file_changes(
         restored.push(relative);
     }
     Ok(restored)
+}
+
+/// Drain the whole pipe to avoid backpressure, retaining one extra byte to flag truncation.
+async fn read_output(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let count = match pipe.read(&mut chunk).await {
+            Ok(0) => return Ok(output),
+            Ok(count) => count,
+            Err(error) => return Err(error),
+        };
+        let remaining = MAX_OUTPUT_BYTES + 1 - output.len();
+        output.extend_from_slice(&chunk[..count.min(remaining)]);
+    }
+}
+
+#[tokio::test]
+async fn output_reader_discards_excess_bytes_and_reaches_eof() {
+    let input = vec![b'x'; MAX_OUTPUT_BYTES * 3];
+    let mut pipe = input.as_slice();
+    match read_output(&mut pipe).await {
+        Ok(bytes) => assert_eq!(bytes.len(), MAX_OUTPUT_BYTES + 1),
+        Err(error) => panic!("failed to drain output: {error}"),
+    }
+    assert!(pipe.is_empty());
+}
+
+/// Terminate descendants holding pipes open, then reap the direct child.
+async fn terminate_command(child: &mut tokio::process::Child, mut reason: String) -> ToolResult {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: pre_exec made the still-unreaped child leader of its own group.
+        if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                reason.push_str(&format!(" Failed to kill process group: {error}."));
+            }
+        }
+    }
+    // The group signal may already have terminated the child. Always wait either way.
+    let killed = child.kill().await;
+    if let Err(error) = child.wait().await {
+        if let Err(kill_error) = killed {
+            reason.push_str(&format!(" Failed to kill child: {kill_error}."));
+        }
+        reason.push_str(&format!(" Failed to reap child: {error}."));
+    }
+    ToolResult::error(reason)
 }
 
 struct Bash(Arc<WorkspacePolicy>);
@@ -629,9 +801,14 @@ impl AgentTool for Bash {
         &self,
         args: &Value,
     ) -> Result<Option<ToolPermissionDescription>, String> {
-        let cmd = string(args, "command")?;
-        let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
-        self.0.resolve_existing(cwd, true)?;
+        let cmd = match string(args, "command") {
+            Ok(command) => command,
+            Err(error) => return Err(error),
+        };
+        let cwd = directory_arg(args, "cwd");
+        if let Err(error) = self.0.resolve_existing(cwd, true) {
+            return Err(format!("Invalid working directory: {error}"));
+        }
         Ok(Some(ToolPermissionDescription {
             summary: format!("Run in {cwd}: {cmd}"),
             preview: Some(format!("$ {cmd}")),
@@ -653,7 +830,7 @@ impl AgentTool for Bash {
             Ok(v) => v,
             Err(e) => return ToolResult::error(e),
         };
-        let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
+        let cwd = directory_arg(args, "cwd");
         let (abs, _) = match self.0.resolve_existing(cwd, true) {
             Ok(v) => v,
             Err(e) => return ToolResult::error(e),
@@ -670,6 +847,19 @@ impl AgentTool for Bash {
             process.arg("-c");
             process
         };
+        #[cfg(unix)]
+        // SAFETY: only async-signal-safe setpgid and errno access run between fork and exec.
+        unsafe {
+            process.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        if cancel.is_cancelled() {
+            return ToolResult::error("Command aborted.");
+        }
         let mut child = match process
             .arg(command)
             .current_dir(abs)
@@ -681,29 +871,37 @@ impl AgentTool for Bash {
             Ok(v) => v,
             Err(e) => return ToolResult::error(format!("Failed to start command: {e}")),
         };
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
+            (Some(stdout), Some(stderr)) => (stdout, stderr),
+            _ => {
+                return terminate_command(&mut child, "Failed to capture command output.".into())
+                    .await;
+            }
+        };
         let wait = async {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let read = tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-            let status = child.wait().await;
-            (read, status, out, err)
+            // Keep the child PID reserved until descendants have closed both pipes.
+            let (out, err) = match tokio::try_join!(read_output(stdout), read_output(stderr)) {
+                Ok(streams) => streams,
+                Err(error) => return Err(error.to_string()),
+            };
+            match child.wait().await {
+                Ok(status) => Ok((status, out, err)),
+                Err(error) => Err(error.to_string()),
+            }
         };
-        let outcome = tokio::select! {_=cancel.cancelled()=>{let _=child.kill().await;return ToolResult::error("Command aborted.")},value=tokio::time::timeout(Duration::from_secs(timeout as u64),wait)=>value};
-        let Ok((read, status, out, err)) = outcome else {
-            return ToolResult::error("Command timed out.");
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("Command aborted.".into()),
+            _ = tokio::time::sleep(Duration::from_secs(timeout as u64)) => Err("Command timed out.".into()),
+            result = wait => result,
         };
-        if let Err(e) = read {
-            return ToolResult::error(e.to_string());
-        }
-        let status = match status {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(e.to_string()),
+        let (status, out, err) = match outcome {
+            Ok(result) => result,
+            Err(error) => return terminate_command(&mut child, error).await,
         };
-        let output_truncated = out.len() > 1024 * 1024 || err.len() > 1024 * 1024;
-        let out = String::from_utf8_lossy(&out[..out.len().min(1024 * 1024)]);
-        let err = String::from_utf8_lossy(&err[..err.len().min(1024 * 1024)]);
+        let output_truncated = out.len() > MAX_OUTPUT_BYTES || err.len() > MAX_OUTPUT_BYTES;
+        let out = String::from_utf8_lossy(&out[..out.len().min(MAX_OUTPUT_BYTES)]);
+        let err = String::from_utf8_lossy(&err[..err.len().min(MAX_OUTPUT_BYTES)]);
         if let Some(s) = detect_secret(&format!("{out}\n{err}")) {
             return ToolResult::error(format!(
                 "Command output withheld because it contained a detected {s}. Exit code: {:?}.",
@@ -737,18 +935,22 @@ pub fn normalize_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 pub fn detect_secret(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    if Regex::new(r"(?i)-----begin (rsa |ec |openssh )?private key-----")
-        .unwrap()
-        .is_match(text)
-    {
-        Some("private key")
-    } else if Regex::new(r"(?i)(sk-[a-z0-9_-]{20,}|gh[opusr]_[a-z0-9]{20,}|workos_[a-z0-9_-]{20,})")
-        .unwrap()
-        .is_match(text)
-    {
-        Some("API token")
-    } else if lower.contains("aws_secret_access_key=") {
+    static PRIVATE_KEY: std::sync::LazyLock<Result<Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)-----begin (rsa |ec |openssh )?private key-----")
+        });
+    static API_TOKEN: std::sync::LazyLock<Result<Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)(sk-[a-z0-9_-]{20,}|gh[opusr]_[a-z0-9]{20,}|workos_[a-z0-9_-]{20,})")
+        });
+    for (pattern, kind) in [(&*PRIVATE_KEY, "private key"), (&*API_TOKEN, "API token")] {
+        match pattern {
+            Ok(regex) if regex.is_match(text) => return Some(kind),
+            Ok(_) => {}
+            Err(_) => return Some("potential secret"),
+        }
+    }
+    if text.to_ascii_lowercase().contains("aws_secret_access_key=") {
         Some("AWS secret")
     } else {
         None
@@ -773,6 +975,12 @@ fn definition(name: &str, description: &str, parameters: Value) -> AgentToolDefi
         parameters,
     }
 }
+fn directory_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    if let Some(path) = args.get(key).and_then(Value::as_str) {
+        return path;
+    }
+    "."
+}
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -780,7 +988,10 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} must be a non-empty string."))
 }
 fn integer(v: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
-    let value = v.get(key).and_then(Value::as_u64).unwrap_or(default as u64) as usize;
+    let value = match v.get(key).and_then(Value::as_u64) {
+        Some(number) => number as usize,
+        None => default,
+    };
     if value < min || value > max {
         Err(format!("{key} must be from {min} to {max}."))
     } else {
@@ -788,10 +999,12 @@ fn integer(v: &Value, key: &str, default: usize, min: usize, max: usize) -> Resu
     }
 }
 fn relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    match path.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(_) => path,
+    }
+    .to_string_lossy()
+    .replace('\\', "/")
 }
 fn truncate(mut value: String) -> String {
     if value.chars().count() > MAX_RESULT_CHARS {
@@ -800,16 +1013,15 @@ fn truncate(mut value: String) -> String {
     }
     value
 }
-fn result(value: Result<String, String>) -> ToolResult {
-    match value {
-        Ok(v) => ToolResult::ok(v),
-        Err(e) => ToolResult::error(e),
-    }
-}
-fn replace_once(input: &str, old: &str, new: &str) -> Result<String, String> {
-    if old.is_empty() {
-        return Err("old_string must not be empty.".into());
-    }
+fn replace_once(input: &str, edit: &Value) -> Result<String, String> {
+    let old = match string(edit, "old_string") {
+        Ok(old) => old,
+        Err(error) => return Err(format!("Invalid replacement: {error}")),
+    };
+    let new = match edit.get("new_string").and_then(Value::as_str) {
+        Some(new) => new,
+        None => return Err("new_string must be a string.".into()),
+    };
     let count = input.matches(old).count();
     if count != 1 {
         return Err(format!(

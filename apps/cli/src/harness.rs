@@ -1,8 +1,9 @@
 use async_trait::async_trait;
+use fs2::FileExt;
 use futures::stream;
 use ronin_agent_core::{
-    AgentCompletionRequest, AgentLoopError, CompletionClient, CompletionStream, FinishReason,
-    GenerationStreamEvent, ModelSummary, TokenUsage,
+    AgentCompletionRequest, AgentLoopError, AgentMessage, CompletionClient, CompletionStream,
+    FinishReason, GenerationStreamEvent, ModelSummary, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -64,10 +66,31 @@ pub struct HarnessStatus {
     pub detail: String,
 }
 
-#[derive(Debug, Clone)]
-struct HarnessContext {
-    cwd: PathBuf,
-    permission_mode: PermissionMode,
+/// Workspace and permission policy a native harness run executes under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessContext {
+    pub cwd: PathBuf,
+    pub permission_mode: PermissionMode,
+}
+
+impl HarnessContext {
+    pub fn new(cwd: &Path, permission_mode: PermissionMode) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            permission_mode,
+        }
+    }
+}
+
+/// Bounds for local harness probes so a hung binary cannot stall startup.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -133,15 +156,12 @@ impl HarnessRegistry {
     }
 
     pub async fn statuses(&self) -> Vec<HarnessStatus> {
-        let mut statuses = Vec::new();
-        for kind in [
-            HarnessKind::Codex,
-            HarnessKind::Claude,
-            HarnessKind::OpenCode,
-        ] {
-            statuses.push(probe_status(kind).await);
-        }
-        statuses
+        let (codex, claude, opencode) = tokio::join!(
+            probe_status_with_timeout(HarnessKind::Codex),
+            probe_status_with_timeout(HarnessKind::Claude),
+            probe_status_with_timeout(HarnessKind::OpenCode),
+        );
+        vec![codex, claude, opencode]
     }
 
     pub async fn setup(&self, kind: HarnessKind) -> Result<(), String> {
@@ -173,25 +193,40 @@ impl HarnessRegistry {
 
     pub async fn models(&self) -> Vec<ModelSummary> {
         let statuses = self.statuses().await;
-        let mut models = Vec::new();
-        for status in statuses {
-            if !status.installed || !status.authenticated {
-                continue;
-            }
-            match status.kind {
-                HarnessKind::Codex => models.extend(codex_models().await),
-                HarnessKind::Claude => models.extend(claude_models()),
-                HarnessKind::OpenCode => models.extend(opencode_models().await),
-            }
+        let is_ready = |kind: HarnessKind| {
+            statuses
+                .iter()
+                .any(|status| status.kind == kind && status.installed && status.authenticated)
+        };
+        let (codex, opencode) = tokio::join!(
+            async {
+                if is_ready(HarnessKind::Codex) {
+                    codex_models().await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if is_ready(HarnessKind::OpenCode) {
+                    opencode_models().await
+                } else {
+                    vec![]
+                }
+            },
+        );
+        let mut models = codex;
+        if is_ready(HarnessKind::Claude) {
+            models.extend(claude_models());
         }
+        models.extend(opencode);
         models
     }
 
     fn context(&self) -> HarnessContext {
-        self.context
-            .read()
-            .expect("harness context lock poisoned")
-            .clone()
+        match self.context.read() {
+            Ok(context) => context.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     fn native_session(&self, ronin_session_id: Option<&str>, kind: HarnessKind) -> Option<String> {
@@ -214,59 +249,77 @@ impl HarnessRegistry {
         let Some(id) = ronin_session_id else {
             return;
         };
-        let mut sessions = self.sessions.lock().expect("native session lock poisoned");
-        sessions.sessions.insert(
-            native_session_key(id, kind),
-            NativeSession {
-                harness: kind.id().into(),
-                native_id: native_id.into(),
-            },
-        );
-        let _ = persist_native_sessions(&self.home, &sessions);
+        let key = native_session_key(id, kind);
+        let session = NativeSession {
+            harness: kind.id().into(),
+            native_id: native_id.into(),
+        };
+        self.update_native_sessions(|sessions| {
+            sessions.sessions.insert(key.clone(), session.clone());
+        });
     }
-}
 
-fn native_session_key(ronin_session_id: &str, kind: HarnessKind) -> String {
-    format!("{ronin_session_id}:{}", kind.id())
-}
+    /// Forgets every native harness session linked to `ronin_session_id`, so
+    /// the next turn starts fresh native sessions (e.g. after `/clear`).
+    pub fn clear_native_sessions(&self, ronin_session_id: &str) {
+        let prefix = format!("{ronin_session_id}:");
+        self.update_native_sessions(|sessions| {
+            sessions.sessions.retain(|key, _| !key.starts_with(&prefix));
+        });
+    }
 
-#[async_trait]
-impl CompletionClient for HarnessRegistry {
-    async fn create_completion(
+    /// Applies `mutate` to the latest on-disk session map under an exclusive
+    /// cross-process lock, then mirrors the result in memory. If the disk is
+    /// unavailable the change still applies to this process.
+    fn update_native_sessions(&self, mutate: impl Fn(&mut NativeSessions)) {
+        match update_native_sessions_on_disk(&self.home, &mutate) {
+            Ok(latest) => *lock_or_recover(&self.sessions) = latest,
+            Err(_) => mutate(&mut lock_or_recover(&self.sessions)),
+        }
+    }
+
+    /// Like [`CompletionClient::create_completion`], but runs under `context`
+    /// instead of the registry's shared context when one is given, so
+    /// concurrent requests for different workspaces cannot affect each other.
+    pub async fn create_completion_with_context(
         &self,
         request: AgentCompletionRequest,
         cancel: &CancellationToken,
+        context: Option<&HarnessContext>,
     ) -> Result<CompletionStream, AgentLoopError> {
-        let (kind, model) = split_model(&request.model).ok_or_else(|| {
-            AgentLoopError::new(
-                "unsupported_harness_model",
-                format!("No native harness owns model {}", request.model),
-                false,
-            )
-        })?;
-        let prompt = request
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                ronin_agent_core::AgentMessage::User { content } => Some(content.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                AgentLoopError::new("missing_prompt", "No user prompt was supplied", false)
-            })?;
+        let (kind, model) = match split_model(&request.model) {
+            Some(value) => value,
+            None => {
+                return Err(AgentLoopError::new(
+                    "unsupported_harness_model",
+                    format!("No native harness owns model {}", request.model),
+                    false,
+                ))
+            }
+        };
+        let native_session = self.native_session(request.session_id.as_deref(), kind);
+        let prompt = match harness_prompt(&request.messages, native_session.is_some()) {
+            Some(prompt) => prompt,
+            None => {
+                return Err(AgentLoopError::new(
+                    "missing_prompt",
+                    "No user prompt was supplied",
+                    false,
+                ))
+            }
+        };
+        let context = match context {
+            Some(context) => context.clone(),
+            None => self.context(),
+        };
         let generation_id = Uuid::new_v4().to_string();
         let generation_cancel = cancel.child_token();
-        self.cancellations
-            .lock()
-            .expect("harness cancellation lock poisoned")
+        lock_or_recover(&self.cancellations)
             .insert(generation_id.clone(), generation_cancel.clone());
 
         let (tx, rx) = mpsc::channel(128);
         let registry = self.clone();
         let request_session_id = request.session_id.clone();
-        let native_session = self.native_session(request.session_id.as_deref(), kind);
-        let context = self.context();
         let generation_for_cleanup = generation_id.clone();
         tokio::spawn(async move {
             let result = run_harness(
@@ -290,11 +343,7 @@ impl CompletionClient for HarnessRegistry {
                     }))
                     .await;
             }
-            registry
-                .cancellations
-                .lock()
-                .expect("harness cancellation lock poisoned")
-                .remove(&generation_for_cleanup);
+            lock_or_recover(&registry.cancellations).remove(&generation_for_cleanup);
         });
         Ok(CompletionStream {
             generation_id,
@@ -302,6 +351,80 @@ impl CompletionClient for HarnessRegistry {
                 receiver.recv().await.map(|event| (event, receiver))
             })),
         })
+    }
+}
+
+fn native_session_key(ronin_session_id: &str, kind: HarnessKind) -> String {
+    format!("{ronin_session_id}:{}", kind.id())
+}
+
+/// Builds the stdin prompt for a native harness from Ronin's conversation.
+///
+/// Resumed native sessions already hold the conversation, so they get only the
+/// latest user message. A fresh native session (first turn, or switching to a
+/// harness mid-conversation) also gets the system instructions (safety prompt,
+/// `RONIN.md`/`AGENTS.md`, compacted summaries) and the earlier user/assistant
+/// turns, so no context is silently lost. Returns `None` without a user message.
+fn harness_prompt(messages: &[AgentMessage], has_native_session: bool) -> Option<String> {
+    let last_user = match messages
+        .iter()
+        .rposition(|message| matches!(message, AgentMessage::User { .. }))
+    {
+        Some(index) => index,
+        None => return None,
+    };
+    let prompt = match &messages[last_user] {
+        AgentMessage::User { content } => content.clone(),
+        _ => return None,
+    };
+    if has_native_session {
+        return Some(prompt);
+    }
+    let mut instructions = Vec::new();
+    let mut history = Vec::new();
+    for message in &messages[..last_user] {
+        match message {
+            AgentMessage::System { content } if !content.trim().is_empty() => {
+                instructions.push(content.trim().to_string())
+            }
+            AgentMessage::User { content } if !content.trim().is_empty() => {
+                history.push(format!("User: {}", content.trim()))
+            }
+            AgentMessage::Assistant { content, .. } if !content.trim().is_empty() => {
+                history.push(format!("Assistant: {}", content.trim()))
+            }
+            _ => {}
+        }
+    }
+    if instructions.is_empty() && history.is_empty() {
+        return Some(prompt);
+    }
+    let mut out = String::new();
+    if !instructions.is_empty() {
+        out.push_str("<instructions>\n");
+        out.push_str(&instructions.join("\n\n"));
+        out.push_str("\n</instructions>\n\n");
+    }
+    if !history.is_empty() {
+        out.push_str("<conversation_so_far>\n");
+        out.push_str(&history.join("\n\n"));
+        out.push_str("\n</conversation_so_far>\n\n");
+    }
+    out.push_str("<current_request>\n");
+    out.push_str(&prompt);
+    out.push_str("\n</current_request>\n");
+    Some(out)
+}
+
+#[async_trait]
+impl CompletionClient for HarnessRegistry {
+    async fn create_completion(
+        &self,
+        request: AgentCompletionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<CompletionStream, AgentLoopError> {
+        self.create_completion_with_context(request, cancel, None)
+            .await
     }
 
     async fn resume_completion(
@@ -334,8 +457,32 @@ fn split_model(model: &str) -> Option<(HarnessKind, String)> {
         .map(|model| (HarnessKind::OpenCode, model.into()))
 }
 
+async fn probe_status_with_timeout(kind: HarnessKind) -> HarnessStatus {
+    match tokio::time::timeout(PROBE_TIMEOUT, probe_status(kind)).await {
+        Ok(status) => status,
+        // Dropping the probe future kills its child (kill_on_drop).
+        Err(_) => HarnessStatus {
+            kind,
+            installed: false,
+            authenticated: false,
+            detail: format!(
+                "{} did not respond within {} seconds",
+                kind.binary(),
+                PROBE_TIMEOUT.as_secs()
+            ),
+        },
+    }
+}
+
+/// A short-lived probe command that dies with the future that awaits it.
+fn probe_command(kind: HarnessKind) -> Command {
+    let mut command = Command::new(kind.binary());
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    command
+}
+
 async fn probe_status(kind: HarnessKind) -> HarnessStatus {
-    let version = Command::new(kind.binary()).arg("--version").output().await;
+    let version = probe_command(kind).arg("--version").output().await;
     let Ok(version) = version else {
         return HarnessStatus {
             kind,
@@ -353,33 +500,25 @@ async fn probe_status(kind: HarnessKind) -> HarnessStatus {
         };
     }
     let auth = match kind {
-        HarnessKind::Codex => {
-            Command::new("codex")
-                .args(["login", "status"])
-                .output()
-                .await
-        }
+        HarnessKind::Codex => probe_command(kind).args(["login", "status"]).output().await,
         HarnessKind::Claude => {
-            Command::new("claude")
+            probe_command(kind)
                 .args(["auth", "status", "--json"])
                 .output()
                 .await
         }
-        HarnessKind::OpenCode => {
-            Command::new("opencode")
-                .args(["auth", "list"])
-                .output()
-                .await
-        }
+        HarnessKind::OpenCode => probe_command(kind).args(["auth", "list"]).output().await,
     };
     let (authenticated, auth_detail) = match auth {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let authenticated = match kind {
-                HarnessKind::Claude => serde_json::from_str::<Value>(&stdout)
-                    .ok()
-                    .and_then(|value| value.get("loggedIn").and_then(Value::as_bool))
-                    .unwrap_or(false),
+                HarnessKind::Claude => {
+                    serde_json::from_str::<Value>(&stdout)
+                        .ok()
+                        .and_then(|value| value.get("loggedIn").and_then(Value::as_bool))
+                        == Some(true)
+                }
                 HarnessKind::OpenCode => {
                     !stdout.trim().is_empty()
                         && !stdout.to_ascii_lowercase().contains("no credentials")
@@ -427,7 +566,12 @@ fn claude_models() -> Vec<ModelSummary> {
 }
 
 async fn opencode_models() -> Vec<ModelSummary> {
-    let Ok(output) = Command::new("opencode").arg("models").output().await else {
+    let output = tokio::time::timeout(
+        MODEL_LIST_TIMEOUT,
+        probe_command(HarnessKind::OpenCode).arg("models").output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else {
         return vec![];
     };
     if !output.status.success() {
@@ -528,6 +672,156 @@ async fn codex_models() -> Vec<ModelSummary> {
         .collect()
 }
 
+/// Command-line arguments for one native harness run. Each harness gets the
+/// closest native equivalent of Ronin's permission mode; modes that need an
+/// interactive approval the harness cannot surface fall back to read-only.
+fn harness_args(
+    kind: HarnessKind,
+    model: &str,
+    native_session: Option<&str>,
+    ronin_session_id: Option<&str>,
+    context: &HarnessContext,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut push = |values: &[&str]| args.extend(values.iter().map(|value| value.to_string()));
+    match kind {
+        HarnessKind::Codex => {
+            push(&["exec"]);
+            if let Some(session) = native_session {
+                push(&["resume", session]);
+            } else {
+                push(&["--cd", context.cwd.to_string_lossy().as_ref()]);
+            }
+            push(&["--model", model, "--json", "--skip-git-repo-check"]);
+            match context.permission_mode {
+                PermissionMode::Plan | PermissionMode::Default => push(&[
+                    "--config",
+                    "approval_policy=\"never\"",
+                    "--config",
+                    "sandbox_mode=\"read-only\"",
+                ]),
+                PermissionMode::AcceptEdits | PermissionMode::Auto => push(&[
+                    "--config",
+                    "approval_policy=\"never\"",
+                    "--config",
+                    "sandbox_mode=\"workspace-write\"",
+                ]),
+                PermissionMode::Yolo => push(&["--dangerously-bypass-approvals-and-sandbox"]),
+            }
+            push(&["-"]);
+        }
+        HarnessKind::Claude => {
+            push(&["--print", "--output-format", "stream-json"]);
+            push(&["--include-partial-messages", "--verbose"]);
+            push(&["--model", model]);
+            if let Some(session) = native_session {
+                push(&["--resume", session]);
+            } else if let Some(session) = ronin_session_id {
+                push(&["--session-id", session]);
+            }
+            let mode = match context.permission_mode {
+                // Print mode cannot surface Claude's interactive permission UI.
+                // Deny approval-requiring actions instead of silently granting them.
+                PermissionMode::Default => "dontAsk",
+                PermissionMode::AcceptEdits => "acceptEdits",
+                PermissionMode::Plan => "plan",
+                PermissionMode::Auto => "auto",
+                PermissionMode::Yolo => "bypassPermissions",
+            };
+            push(&["--permission-mode", mode]);
+            if context.permission_mode == PermissionMode::Yolo {
+                push(&["--allow-dangerously-skip-permissions"]);
+            }
+        }
+        HarnessKind::OpenCode => {
+            push(&["run"]);
+            if let Some(session) = native_session {
+                push(&["--session", session]);
+            }
+            push(&["--model", model, "--format", "json"]);
+            match context.permission_mode {
+                // OpenCode's built-in `plan` agent denies file edits. Like Codex,
+                // Default runs read-only because `opencode run` cannot ask.
+                PermissionMode::Plan | PermissionMode::Default => push(&["--agent", "plan"]),
+                PermissionMode::AcceptEdits => {}
+                PermissionMode::Auto | PermissionMode::Yolo => push(&["--auto"]),
+            }
+        }
+    }
+    args
+}
+
+/// Puts the harness in its own process group so cancellation can stop every
+/// process it started, not just the direct child.
+fn isolate_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// Stops a harness run: kills its whole process group (Unix), reaps the child,
+/// and stops the stderr collector.
+async fn terminate_child(
+    child: &mut tokio::process::Child,
+    stderr_task: &tokio::task::JoinHandle<String>,
+) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill(2) only sends a signal; the negative pid targets the
+            // process group created for this child by `isolate_process_group`.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    stderr_task.abort();
+}
+
+/// Tracks emitted assistant text for one harness run and drops events that
+/// repeat text which was already streamed.
+#[derive(Debug, Default)]
+struct HarnessOutput {
+    emitted_text: bool,
+    /// Codex streamed deltas for the current agent message, so its
+    /// `item.completed` full text would be a duplicate.
+    codex_message_streamed: bool,
+}
+
+impl HarnessOutput {
+    fn text_for(&mut self, kind: HarnessKind, value: &Value) -> Option<String> {
+        let event_type = value.get("type").and_then(Value::as_str);
+        match kind {
+            HarnessKind::Claude if self.emitted_text && event_type == Some("result") => {
+                return None
+            }
+            HarnessKind::Codex
+                if event_type == Some("item.completed")
+                    && value.pointer("/item/type").and_then(Value::as_str)
+                        == Some("agent_message") =>
+            {
+                if self.codex_message_streamed {
+                    self.codex_message_streamed = false;
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        let text = match extract_delta(kind, value) {
+            Some(text) if !text.is_empty() => text,
+            _ => return None,
+        };
+        if kind == HarnessKind::Codex && event_type == Some("item.agentMessage.delta") {
+            self.codex_message_streamed = true;
+        }
+        self.emitted_text = true;
+        Some(text)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_harness(
     kind: HarnessKind,
@@ -541,101 +835,44 @@ async fn run_harness(
     registry: &HarnessRegistry,
 ) -> Result<(), AgentLoopError> {
     let mut command = Command::new(kind.binary());
-    match kind {
-        HarnessKind::Codex => {
-            command.current_dir(&context.cwd).arg("exec");
-            if let Some(session) = native_session {
-                command.args(["resume", session]);
-            } else {
-                command.args(["--cd", context.cwd.to_string_lossy().as_ref()]);
-            }
-            command.args(["--model", model, "--json", "--skip-git-repo-check"]);
-            match context.permission_mode {
-                PermissionMode::Plan | PermissionMode::Default => {
-                    command.args([
-                        "--config",
-                        "approval_policy=\"never\"",
-                        "--config",
-                        "sandbox_mode=\"read-only\"",
-                    ]);
-                }
-                PermissionMode::AcceptEdits | PermissionMode::Auto => {
-                    command.args([
-                        "--config",
-                        "approval_policy=\"never\"",
-                        "--config",
-                        "sandbox_mode=\"workspace-write\"",
-                    ]);
-                }
-                PermissionMode::Yolo => {
-                    command.arg("--dangerously-bypass-approvals-and-sandbox");
-                }
-            }
-            command.arg("-");
-        }
-        HarnessKind::Claude => {
-            command
-                .current_dir(&context.cwd)
-                .args(["--print", "--output-format", "stream-json"])
-                .args(["--include-partial-messages", "--verbose"])
-                .args(["--model", model]);
-            if let Some(session) = native_session {
-                command.args(["--resume", session]);
-            } else if let Some(session) = ronin_session_id {
-                command.args(["--session-id", session]);
-            }
-            let mode = match context.permission_mode {
-                // Print mode cannot surface Claude's interactive permission UI.
-                // Deny approval-requiring actions instead of silently granting them.
-                PermissionMode::Default => "dontAsk",
-                PermissionMode::AcceptEdits => "acceptEdits",
-                PermissionMode::Plan => "plan",
-                PermissionMode::Auto => "auto",
-                PermissionMode::Yolo => "bypassPermissions",
-            };
-            command.args(["--permission-mode", mode]);
-            if context.permission_mode == PermissionMode::Yolo {
-                command.arg("--allow-dangerously-skip-permissions");
-            }
-        }
-        HarnessKind::OpenCode => {
-            command.current_dir(&context.cwd).arg("run");
-            if let Some(session) = native_session {
-                command.args(["--session", session]);
-            }
-            command.args(["--model", model, "--format", "json"]);
-            if matches!(
-                context.permission_mode,
-                PermissionMode::Auto | PermissionMode::Yolo
-            ) {
-                command.arg("--auto");
-            }
-        }
-    }
     command
+        .current_dir(&context.cwd)
+        .args(harness_args(
+            kind,
+            model,
+            native_session,
+            ronin_session_id,
+            context,
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| {
+    isolate_process_group(&mut command);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Err(AgentLoopError::new(
+                "harness_spawn_failed",
+                format!("Could not start {}: {error}", kind.id()),
+                false,
+            ))
+        }
+    };
+    let pipes_missing = || {
         AgentLoopError::new(
             "harness_spawn_failed",
-            format!("Could not start {}: {error}", kind.id()),
+            format!("{} started without piped stdio", kind.id()),
             false,
         )
-    })?;
-    let mut stdin = child.stdin.take().expect("piped harness stdin");
-    stdin.write_all(prompt.as_bytes()).await.map_err(|error| {
-        AgentLoopError::new(
-            "harness_prompt_failed",
-            format!("Could not send the prompt to {}: {error}", kind.id()),
-            true,
-        )
-    })?;
-    drop(stdin);
-    let stdout = child.stdout.take().expect("piped harness stdout");
-    let stderr = child.stderr.take().expect("piped harness stderr");
-    let stderr_task = tokio::spawn(async move {
+    };
+    let (Some(mut stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill().await;
+        return Err(pipes_missing());
+    };
+    let mut stderr_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut output = String::new();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -646,53 +883,87 @@ async fn run_harness(
         }
         output
     });
-    let mut lines = BufReader::new(stdout).lines();
-    let mut emitted_text = false;
+    let mut output = HarnessOutput::default();
     let mut usage = None;
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = tx.send(Ok(GenerationStreamEvent::Done {
-                    message_id: None,
-                    usage,
-                    cost_micro: None,
-                    finish_reason: FinishReason::Stopped,
-                })).await;
-                return Ok(());
+    // Race the whole exchange, including blocked pipe writes, event delivery,
+    // process exit and descendants holding stderr open, against cancellation.
+    let exchange = async {
+        if let Err(error) = stdin.write_all(prompt.as_bytes()).await {
+            return Err(AgentLoopError::new(
+                "harness_prompt_failed",
+                format!("Could not send the prompt to {}: {error}", kind.id()),
+                true,
+            ));
+        }
+        drop(stdin);
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(AgentLoopError::new(
+                        "harness_stream_failed",
+                        error.to_string(),
+                        true,
+                    ))
+                }
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(native_id) = native_session_id(kind, &value) {
+                registry.save_native_session(ronin_session_id, kind, &native_id);
             }
-            line = lines.next_line() => {
-                let line = line.map_err(|error| AgentLoopError::new("harness_stream_failed", error.to_string(), true))?;
-                let Some(line) = line else { break };
-                let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
-                if let Some(native_id) = native_session_id(kind, &value) {
-                    registry.save_native_session(ronin_session_id, kind, &native_id);
-                }
-                if let Some(next_usage) = extract_usage(&value) {
-                    usage = Some(next_usage);
-                }
-                if let Some(reasoning) = extract_reasoning(kind, &value) {
-                    let _ = tx.send(Ok(GenerationStreamEvent::Reasoning { text: reasoning })).await;
-                }
-                let duplicate_claude_result = kind == HarnessKind::Claude
-                    && emitted_text
-                    && value.get("type").and_then(Value::as_str) == Some("result");
-                if !duplicate_claude_result {
-                    if let Some(text) = extract_delta(kind, &value) {
-                    if !text.is_empty() {
-                        emitted_text = true;
-                        let _ = tx.send(Ok(GenerationStreamEvent::Delta { text })).await;
-                    }
-                    }
-                }
+            if let Some(next_usage) = extract_usage(&value) {
+                usage = Some(next_usage);
+            }
+            if let Some(reasoning) = extract_reasoning(kind, &value) {
+                let _ = tx
+                    .send(Ok(GenerationStreamEvent::Reasoning { text: reasoning }))
+                    .await;
+            }
+            if let Some(text) = output.text_for(kind, &value) {
+                let _ = tx.send(Ok(GenerationStreamEvent::Delta { text })).await;
             }
         }
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| AgentLoopError::new("harness_wait_failed", error.to_string(), true))?;
-    let stderr = stderr_task.await.unwrap_or_default();
+        // Keep the process group ID reserved until descendants close stderr.
+        let stderr = match (&mut stderr_task).await {
+            Ok(stderr) => stderr,
+            Err(_) => String::new(),
+        };
+        let status = match child.wait().await {
+            Ok(status) => status,
+            Err(error) => {
+                return Err(AgentLoopError::new(
+                    "harness_wait_failed",
+                    error.to_string(),
+                    true,
+                ))
+            }
+        };
+        Ok((status, stderr))
+    };
+    let (status, stderr) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            terminate_child(&mut child, &stderr_task).await;
+            let _ = tx.send(Ok(GenerationStreamEvent::Done {
+                message_id: None,
+                usage,
+                cost_micro: None,
+                finish_reason: FinishReason::Stopped,
+            })).await;
+            return Ok(());
+        }
+        result = exchange => match result {
+            Ok(result) => result,
+            Err(error) => {
+                terminate_child(&mut child, &stderr_task).await;
+                return Err(error);
+            }
+        },
+    };
     if !status.success() {
         return Err(AgentLoopError::new(
             "harness_failed",
@@ -704,7 +975,7 @@ async fn run_harness(
             false,
         ));
     }
-    if !emitted_text {
+    if !output.emitted_text {
         return Err(AgentLoopError::new(
             "harness_empty_response",
             format!("{} completed without returning assistant text", kind.id()),
@@ -854,15 +1125,63 @@ fn load_native_sessions(home: &Path) -> NativeSessions {
         .unwrap_or_default()
 }
 
-fn persist_native_sessions(home: &Path, sessions: &NativeSessions) -> std::io::Result<()> {
+/// Reloads the session map from disk, applies `mutate`, and writes it back
+/// atomically, all under an exclusive lock on `harness-sessions.lock` so
+/// concurrent Ronin processes never drop each other's native sessions.
+fn update_native_sessions_on_disk(
+    home: &Path,
+    mutate: &dyn Fn(&mut NativeSessions),
+) -> std::io::Result<NativeSessions> {
     let path = native_sessions_path(home);
-    std::fs::create_dir_all(path.parent().expect("harness session path has parent"))?;
-    let raw = serde_json::to_vec_pretty(sessions)?;
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().expect("path has parent"))?;
+    let Some(dir) = path.parent() else {
+        return Err(std::io::Error::other("harness session path has no parent"));
+    };
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return Err(error);
+    }
+    let lock = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("harness-sessions.lock"))
+    {
+        Ok(file) => file,
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = lock.lock_exclusive() {
+        return Err(error);
+    }
+    let mut latest = load_native_sessions(home);
+    mutate(&mut latest);
+    let result = persist_native_sessions(&path, &latest);
+    let _ = FileExt::unlock(&lock);
+    match result {
+        Ok(()) => Ok(latest),
+        Err(error) => Err(error),
+    }
+}
+
+fn persist_native_sessions(path: &Path, sessions: &NativeSessions) -> std::io::Result<()> {
     use std::io::Write;
-    temp.write_all(&raw)?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    let Some(dir) = path.parent() else {
+        return Err(std::io::Error::other("harness session path has no parent"));
+    };
+    let raw = match serde_json::to_vec_pretty(sessions) {
+        Ok(raw) => raw,
+        Err(error) => return Err(std::io::Error::other(error)),
+    };
+    let mut temp = match tempfile::NamedTempFile::new_in(dir) {
+        Ok(temp) => temp,
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = temp.write_all(&raw) {
+        return Err(error);
+    }
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.error),
+    }
 }
 
 #[cfg(test)]
@@ -917,5 +1236,232 @@ mod tests {
                 .as_deref(),
             Some("claude-native-id")
         );
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        }
+    }
+
+    fn assistant(content: &str) -> AgentMessage {
+        AgentMessage::Assistant {
+            content: content.into(),
+            tool_calls: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_registries_do_not_lose_native_sessions() {
+        let home = temp_dir();
+        // Two processes, each with its own stale in-memory copy.
+        let first = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        let second = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        first.save_native_session(Some("a"), HarnessKind::Codex, "codex-a");
+        second.save_native_session(Some("b"), HarnessKind::Claude, "claude-b");
+        let restored = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        assert_eq!(
+            restored
+                .native_session(Some("a"), HarnessKind::Codex)
+                .as_deref(),
+            Some("codex-a")
+        );
+        assert_eq!(
+            restored
+                .native_session(Some("b"), HarnessKind::Claude)
+                .as_deref(),
+            Some("claude-b")
+        );
+    }
+
+    #[test]
+    fn clear_native_sessions_only_forgets_one_ronin_session() {
+        let home = temp_dir();
+        let registry = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        registry.save_native_session(Some("keep"), HarnessKind::Codex, "codex-keep");
+        registry.save_native_session(Some("drop"), HarnessKind::Codex, "codex-drop");
+        registry.save_native_session(Some("drop"), HarnessKind::OpenCode, "open-drop");
+        registry.clear_native_sessions("drop");
+        assert!(registry
+            .native_session(Some("drop"), HarnessKind::Codex)
+            .is_none());
+        let restored = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        assert!(restored
+            .native_session(Some("drop"), HarnessKind::OpenCode)
+            .is_none());
+        assert_eq!(
+            restored
+                .native_session(Some("keep"), HarnessKind::Codex)
+                .as_deref(),
+            Some("codex-keep")
+        );
+    }
+
+    #[test]
+    fn opencode_plan_and_default_modes_use_the_read_only_plan_agent() {
+        let cwd = temp_dir();
+        for mode in [PermissionMode::Plan, PermissionMode::Default] {
+            let args = harness_args(
+                HarnessKind::OpenCode,
+                "openai/gpt",
+                None,
+                None,
+                &HarnessContext::new(cwd.path(), mode),
+            );
+            let joined = args.join(" ");
+            assert!(joined.contains("--agent plan"), "{mode:?}: {joined}");
+            assert!(
+                !args.iter().any(|arg| arg == "--auto"),
+                "{mode:?}: {joined}"
+            );
+        }
+        let auto = harness_args(
+            HarnessKind::OpenCode,
+            "openai/gpt",
+            Some("ses_1"),
+            None,
+            &HarnessContext::new(cwd.path(), PermissionMode::Auto),
+        );
+        assert!(auto.iter().any(|arg| arg == "--auto"));
+        assert!(!auto.iter().any(|arg| arg == "--agent"));
+        assert!(auto.join(" ").contains("--session ses_1"));
+    }
+
+    #[test]
+    fn codex_and_claude_args_follow_the_permission_mode() {
+        let cwd = temp_dir();
+        let plan = harness_args(
+            HarnessKind::Codex,
+            "gpt",
+            None,
+            None,
+            &HarnessContext::new(cwd.path(), PermissionMode::Plan),
+        )
+        .join(" ");
+        assert!(plan.contains("sandbox_mode=\"read-only\""));
+        assert!(plan.ends_with(" -"));
+        let claude = harness_args(
+            HarnessKind::Claude,
+            "sonnet",
+            None,
+            Some("ronin-session"),
+            &HarnessContext::new(cwd.path(), PermissionMode::Plan),
+        )
+        .join(" ");
+        assert!(claude.contains("--permission-mode plan"));
+        assert!(claude.contains("--session-id ronin-session"));
+    }
+
+    #[test]
+    fn codex_streamed_message_is_not_emitted_twice() {
+        let mut output = HarnessOutput::default();
+        let delta =
+            |text: &str| serde_json::json!({"type": "item.agentMessage.delta", "delta": text});
+        let completed = |text: &str| serde_json::json!({"type": "item.completed", "item": {"type": "agent_message", "text": text}});
+        let mut emitted = Vec::new();
+        for event in [delta("Hel"), delta("lo"), completed("Hello")] {
+            if let Some(text) = output.text_for(HarnessKind::Codex, &event) {
+                emitted.push(text);
+            }
+        }
+        assert_eq!(emitted, ["Hel", "lo"]);
+        // A later message that was not streamed still arrives in full.
+        assert_eq!(
+            output
+                .text_for(HarnessKind::Codex, &completed("Second"))
+                .as_deref(),
+            Some("Second")
+        );
+        assert!(output.emitted_text);
+    }
+
+    #[test]
+    fn claude_final_result_is_suppressed_after_streaming() {
+        let mut output = HarnessOutput::default();
+        let delta = serde_json::json!({
+            "type":"stream_event",
+            "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}
+        });
+        let result = serde_json::json!({"type": "result", "result": "hi"});
+        assert_eq!(
+            output.text_for(HarnessKind::Claude, &delta).as_deref(),
+            Some("hi")
+        );
+        assert!(output.text_for(HarnessKind::Claude, &result).is_none());
+        let mut fresh = HarnessOutput::default();
+        assert_eq!(
+            fresh.text_for(HarnessKind::Claude, &result).as_deref(),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn fresh_native_session_receives_instructions_and_history() {
+        let messages = vec![
+            AgentMessage::system("Project instructions from RONIN.md:\n\nUse tabs."),
+            AgentMessage::user("first question"),
+            assistant("first answer"),
+            AgentMessage::user("follow up"),
+        ];
+        let prompt = match harness_prompt(&messages, false) {
+            Some(prompt) => prompt,
+            None => panic!("missing prompt"),
+        };
+        assert!(prompt.contains("Use tabs."));
+        assert!(prompt.contains("User: first question"));
+        assert!(prompt.contains("Assistant: first answer"));
+        assert!(prompt.contains("<current_request>\nfollow up\n</current_request>"));
+        // A resumed native session already holds that context.
+        assert_eq!(
+            harness_prompt(&messages, true).as_deref(),
+            Some("follow up")
+        );
+        // No extra context: the prompt is sent verbatim.
+        assert_eq!(
+            harness_prompt(&[AgentMessage::user("solo")], false).as_deref(),
+            Some("solo")
+        );
+        assert!(harness_prompt(&[assistant("no user")], false).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminating_a_harness_kills_its_process_group() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        isolate_process_group(&mut command);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => panic!("spawn: {error}"),
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => panic!("missing stdout"),
+        };
+        let grandchild = match BufReader::new(stdout).lines().next_line().await {
+            Ok(Some(line)) => match line.trim().parse::<i32>() {
+                Ok(pid) => pid,
+                Err(error) => panic!("pid {line:?}: {error}"),
+            },
+            other => panic!("no grandchild pid: {other:?}"),
+        };
+        let stderr_task = tokio::spawn(std::future::pending::<String>());
+        terminate_child(&mut child, &stderr_task).await;
+        assert!(matches!(stderr_task.await, Err(error) if error.is_cancelled()));
+        let mut alive = true;
+        for _ in 0..50 {
+            // SAFETY: signal 0 only checks whether the process exists.
+            alive = unsafe { libc::kill(grandchild, 0) } == 0;
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive, "grandchild {grandchild} survived cancellation");
     }
 }

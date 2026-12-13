@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::Path,
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -111,9 +112,18 @@ fn current_version() -> Result<Version, UpdateError> {
 }
 
 fn release_client() -> Result<Client, UpdateError> {
-    Ok(Client::builder()
+    // The read timeout catches stalled sockets; the total timeout bounds a
+    // slow-but-alive archive download.
+    match Client::builder()
         .user_agent(format!("ronin/{VERSION}"))
-        .build()?)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .build()
+    {
+        Ok(client) => Ok(client),
+        Err(error) => Err(UpdateError::Request(error)),
+    }
 }
 
 async fn latest_release(client: &Client) -> Result<Release, UpdateError> {
@@ -201,6 +211,26 @@ fn checksum_for(manifest: &[u8], archive_name: &str) -> Result<String, UpdateErr
     Ok(checksum.to_ascii_lowercase())
 }
 
+fn invalid_archive(error: impl std::fmt::Display) -> UpdateError {
+    UpdateError::InvalidArchive(error.to_string())
+}
+
+/// Reads at most `limit` bytes, failing if the stream holds more. Archive
+/// headers can lie about sizes (or decompress far beyond them), so the
+/// declared size is never trusted for the actual read.
+fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, UpdateError> {
+    let mut bytes = Vec::new();
+    if let Err(error) = reader.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+        return Err(invalid_archive(error));
+    }
+    if bytes.len() as u64 > limit {
+        return Err(UpdateError::InvalidArchive(
+            "archive contains an oversized file".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn extract_binary(archive: &[u8], os: &str) -> Result<Vec<u8>, UpdateError> {
     if os == "windows" {
         return extract_zip_binary(archive);
@@ -208,15 +238,20 @@ fn extract_binary(archive: &[u8], os: &str) -> Result<Vec<u8>, UpdateError> {
     let decoder = GzDecoder::new(Cursor::new(archive));
     let mut archive = tar::Archive::new(decoder);
     let mut binary = None;
-    let entries = archive
-        .entries()
-        .map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
+    let entries = match archive.entries() {
+        Ok(entries) => entries,
+        Err(error) => return Err(invalid_archive(error)),
+    };
     for entry in entries {
-        let mut entry = entry.map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
-        let path = entry
-            .path()
-            .map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
-        if path.as_ref() != Path::new("ronin") || !entry.header().entry_type().is_file() {
+        let mut entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Err(invalid_archive(error)),
+        };
+        let is_ronin = match entry.path() {
+            Ok(path) => path.as_ref() == Path::new("ronin"),
+            Err(error) => return Err(invalid_archive(error)),
+        };
+        if !is_ronin || !entry.header().entry_type().is_file() {
             return Err(UpdateError::InvalidArchive(
                 "expected exactly one regular file named ronin".into(),
             ));
@@ -226,36 +261,37 @@ fn extract_binary(archive: &[u8], os: &str) -> Result<Vec<u8>, UpdateError> {
                 "archive contains duplicate or oversized files".into(),
             ));
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
-        binary = Some(bytes);
+        match read_limited(&mut entry, MAX_BINARY_BYTES) {
+            Ok(bytes) => binary = Some(bytes),
+            Err(error) => return Err(error),
+        }
     }
-    binary.ok_or_else(|| UpdateError::InvalidArchive("archive is empty".into()))
+    match binary {
+        Some(bytes) => Ok(bytes),
+        None => Err(UpdateError::InvalidArchive("archive is empty".into())),
+    }
 }
 
 fn extract_zip_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
-    let mut archive = ZipArchive::new(Cursor::new(archive))
-        .map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
+    let mut archive = match ZipArchive::new(Cursor::new(archive)) {
+        Ok(archive) => archive,
+        Err(error) => return Err(invalid_archive(error)),
+    };
     if archive.len() != 1 {
         return Err(UpdateError::InvalidArchive(
             "expected exactly one regular file named ronin.exe".into(),
         ));
     }
-    let mut entry = archive
-        .by_index(0)
-        .map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
+    let mut entry = match archive.by_index(0) {
+        Ok(entry) => entry,
+        Err(error) => return Err(invalid_archive(error)),
+    };
     if entry.name() != "ronin.exe" || !entry.is_file() || entry.size() > MAX_BINARY_BYTES {
         return Err(UpdateError::InvalidArchive(
             "expected exactly one regular file named ronin.exe".into(),
         ));
     }
-    let mut binary = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut binary)
-        .map_err(|error| UpdateError::InvalidArchive(error.to_string()))?;
-    Ok(binary)
+    read_limited(&mut entry, MAX_BINARY_BYTES)
 }
 
 fn replace_executable(destination: &Path, binary: &[u8]) -> Result<(), std::io::Error> {
@@ -411,6 +447,25 @@ mod tests {
             b"binary"
         );
         assert!(extract_binary(&zip_archive("other.exe", b"binary"), "windows").is_err());
+    }
+
+    #[test]
+    fn bounded_reads_reject_streams_larger_than_the_limit() {
+        // An endless stream models a decompression bomb; it must not hang.
+        assert!(matches!(
+            read_limited(std::io::repeat(7), 1024),
+            Err(UpdateError::InvalidArchive(_))
+        ));
+        match read_limited(Cursor::new(vec![1u8; 1024]), 1024) {
+            Ok(bytes) => assert_eq!(bytes.len(), 1024),
+            Err(error) => panic!("exact-limit read failed: {error}"),
+        }
+        assert!(read_limited(Cursor::new(vec![1u8; 1025]), 1024).is_err());
+    }
+
+    #[test]
+    fn release_client_builds_with_timeouts() {
+        assert!(release_client().is_ok());
     }
 
     #[test]

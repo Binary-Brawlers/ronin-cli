@@ -59,7 +59,10 @@ impl PermissionMode {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_config, update_global_defaults, PermissionMode};
+    use super::{
+        load_config, load_config_from, update_global_defaults, ConfigError, PermissionMode,
+        RoninConfig, ThemeMode,
+    };
     use std::fs;
 
     #[test]
@@ -110,6 +113,98 @@ mod tests {
         assert_eq!(loaded.permission_mode, PermissionMode::Plan);
         assert_eq!(loaded.max_credits, Some(12.5));
     }
+
+    fn temp_dir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        }
+    }
+
+    /// Loads config from an empty home/cwd with a fake environment, so tests
+    /// never touch (or race on) the real process environment.
+    fn load_with_env(
+        vars: &[(&str, &str)],
+        api_url_override: Option<&str>,
+    ) -> Result<RoninConfig, ConfigError> {
+        let dir = temp_dir();
+        let vars = vars
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<Vec<_>>();
+        load_config_from(dir.path(), dir.path(), api_url_override, move |key| {
+            vars.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    #[test]
+    fn api_url_override_beats_environment_and_files() {
+        let config = match load_with_env(
+            &[("RONIN_API_URL", "https://env.example")],
+            Some("http://localhost:8787"),
+        ) {
+            Ok(config) => config,
+            Err(error) => panic!("load: {error}"),
+        };
+        assert_eq!(config.api_url, "http://localhost:8787");
+        let config = match load_with_env(&[("RONIN_API_URL", "https://env.example")], None) {
+            Ok(config) => config,
+            Err(error) => panic!("load: {error}"),
+        };
+        assert_eq!(config.api_url, "https://env.example");
+        assert!(load_with_env(&[], Some("ftp://nope")).is_err());
+    }
+
+    #[test]
+    fn max_credits_rejects_nan_and_infinity() {
+        for value in ["NaN", "inf", "-inf", "infinity", "0", "-1", "abc"] {
+            assert!(
+                load_with_env(&[("RONIN_MAX_CREDITS", value)], None).is_err(),
+                "{value} was accepted"
+            );
+        }
+        match load_with_env(&[("RONIN_MAX_CREDITS", "2.5")], None) {
+            Ok(config) => assert_eq!(config.max_credits, Some(2.5)),
+            Err(error) => panic!("load: {error}"),
+        }
+        let home = temp_dir();
+        let ronin = home.path().join(".ronin");
+        assert!(fs::create_dir_all(&ronin).is_ok());
+        assert!(fs::write(ronin.join("config.toml"), "max_credits = nan\n").is_ok());
+        assert!(load_config(home.path(), home.path()).is_err());
+    }
+
+    #[test]
+    fn max_rounds_env_must_be_a_whole_number() {
+        match load_with_env(&[("RONIN_MAX_ROUNDS", "20")], None) {
+            Ok(config) => assert_eq!(config.max_rounds, 20),
+            Err(error) => panic!("load: {error}"),
+        }
+        for value in ["1.9", "-1", "1e2", "NaN", "4294967296", "0", "201"] {
+            assert!(
+                load_with_env(&[("RONIN_MAX_ROUNDS", value)], None).is_err(),
+                "{value} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_defaults_to_auto_and_parses_kebab_case() {
+        match load_with_env(&[], None) {
+            Ok(config) => assert_eq!(config.theme, ThemeMode::Auto),
+            Err(error) => panic!("load: {error}"),
+        }
+        let cwd = temp_dir();
+        assert!(fs::write(cwd.path().join("ronin.toml"), "theme = \"light\"\n").is_ok());
+        match load_config(cwd.path(), cwd.path()) {
+            Ok(config) => assert_eq!(config.theme, ThemeMode::Light),
+            Err(error) => panic!("load: {error}"),
+        }
+        assert!(fs::write(cwd.path().join("ronin.toml"), "theme = \"neon\"\n").is_ok());
+        assert!(load_config(cwd.path(), cwd.path()).is_err());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +221,19 @@ pub struct RoninConfig {
     pub web_search: bool,
     pub max_credits: Option<f64>,
     pub max_rounds: u32,
+    pub theme: ThemeMode,
 }
+
+/// Terminal color theme preference. `Auto` follows the terminal background.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
 impl Default for RoninConfig {
     fn default() -> Self {
         Self {
@@ -141,6 +248,7 @@ impl Default for RoninConfig {
             web_search: true,
             max_credits: None,
             max_rounds: 50,
+            theme: ThemeMode::Auto,
         }
     }
 }
@@ -154,23 +262,52 @@ pub enum ConfigError {
 }
 
 pub fn load_config(cwd: &Path, home: &Path) -> Result<RoninConfig, ConfigError> {
-    let mut value = toml::Value::try_from(RoninConfig::default()).unwrap();
-    merge_file(&mut value, &home.join(".ronin/config.toml"))?;
-    merge_file(&mut value, &cwd.join("ronin.toml"))?;
-    let table = value.as_table_mut().unwrap();
+    load_config_with_overrides(cwd, home, None)
+}
+
+/// Loads config layered as: defaults, `~/.ronin/config.toml`, `./ronin.toml`,
+/// `RONIN_*` environment variables, then `api_url_override` (e.g. `--api-url`),
+/// which wins over everything without mutating the process environment.
+pub fn load_config_with_overrides(
+    cwd: &Path,
+    home: &Path,
+    api_url_override: Option<&str>,
+) -> Result<RoninConfig, ConfigError> {
+    load_config_from(cwd, home, api_url_override, |key| env::var(key).ok())
+}
+
+fn load_config_from(
+    cwd: &Path,
+    home: &Path,
+    api_url_override: Option<&str>,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> Result<RoninConfig, ConfigError> {
+    let mut value = match toml::Value::try_from(RoninConfig::default()) {
+        Ok(value) => value,
+        Err(error) => return Err(ConfigError::Invalid(error.to_string())),
+    };
+    if let Err(error) = merge_file(&mut value, &home.join(".ronin/config.toml")) {
+        return Err(error);
+    }
+    if let Err(error) = merge_file(&mut value, &cwd.join("ronin.toml")) {
+        return Err(error);
+    }
+    let Some(table) = value.as_table_mut() else {
+        return Err(ConfigError::Invalid("config root must be a table".into()));
+    };
     for (env_key, key) in [
         ("RONIN_API_URL", "api_url"),
         ("RONIN_MODEL", "default_model"),
         ("RONIN_INTERNAL_MODEL", "internal_model"),
         ("RONIN_PERMISSION_MODE", "permission_mode"),
     ] {
-        if let Ok(v) = env::var(env_key) {
+        if let Some(v) = read_env(env_key) {
             if !v.is_empty() {
                 table.insert(key.into(), toml::Value::String(v));
             }
         }
     }
-    if let Ok(value) = env::var("RONIN_WEB_SEARCH") {
+    if let Some(value) = read_env("RONIN_WEB_SEARCH") {
         if !value.is_empty() {
             let enabled = match value.to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -190,7 +327,7 @@ pub fn load_config(cwd: &Path, home: &Path) -> Result<RoninConfig, ConfigError> 
         ("RONIN_ALLOWED_COMMANDS", "allowed_commands"),
         ("RONIN_DENIED_COMMANDS", "denied_commands"),
     ] {
-        if let Ok(v) = env::var(env_key) {
+        if let Some(v) = read_env(env_key) {
             if !v.is_empty() {
                 table.insert(
                     key.into(),
@@ -205,29 +342,43 @@ pub fn load_config(cwd: &Path, home: &Path) -> Result<RoninConfig, ConfigError> 
             }
         }
     }
-    for (env_key, key) in [
-        ("RONIN_MAX_CREDITS", "max_credits"),
-        ("RONIN_MAX_ROUNDS", "max_rounds"),
-    ] {
-        if let Ok(v) = env::var(env_key) {
-            if !v.is_empty() {
-                let n = v
-                    .parse::<f64>()
-                    .map_err(|_| ConfigError::Invalid(format!("{key}: expected a number")))?;
-                table.insert(
-                    key.into(),
-                    if key == "max_rounds" {
-                        toml::Value::Integer(n as i64)
-                    } else {
-                        toml::Value::Float(n)
-                    },
-                );
+    if let Some(v) = read_env("RONIN_MAX_CREDITS") {
+        if !v.is_empty() {
+            match v.trim().parse::<f64>() {
+                Ok(credits) => {
+                    table.insert("max_credits".into(), toml::Value::Float(credits));
+                }
+                Err(_) => {
+                    return Err(ConfigError::Invalid(
+                        "max_credits: expected a number".into(),
+                    ))
+                }
             }
         }
     }
-    let config: RoninConfig = value
-        .try_into()
-        .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    if let Some(v) = read_env("RONIN_MAX_ROUNDS") {
+        if !v.is_empty() {
+            match v.trim().parse::<u32>() {
+                Ok(rounds) => {
+                    table.insert("max_rounds".into(), toml::Value::Integer(i64::from(rounds)));
+                }
+                Err(_) => {
+                    return Err(ConfigError::Invalid(
+                        "max_rounds: expected a whole number".into(),
+                    ))
+                }
+            }
+        }
+    }
+    if let Some(url) = api_url_override {
+        if !url.is_empty() {
+            table.insert("api_url".into(), toml::Value::String(url.into()));
+        }
+    }
+    let config: RoninConfig = match value.try_into() {
+        Ok(config) => config,
+        Err(error) => return Err(ConfigError::Invalid(error.to_string())),
+    };
     if !(config.api_url.starts_with("http://") || config.api_url.starts_with("https://")) {
         return Err(ConfigError::Invalid(
             "api_url: expected an HTTP(S) URL".into(),
@@ -238,8 +389,14 @@ pub fn load_config(cwd: &Path, home: &Path) -> Result<RoninConfig, ConfigError> 
             "max_rounds: must be from 1 to 200".into(),
         ));
     }
-    if config.max_credits.is_some_and(|v| v <= 0.0) {
-        return Err(ConfigError::Invalid("max_credits: must be positive".into()));
+    // Rejects NaN and infinity as well as zero and negative budgets.
+    if config
+        .max_credits
+        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+    {
+        return Err(ConfigError::Invalid(
+            "max_credits: must be a finite positive number".into(),
+        ));
     }
     Ok(config)
 }

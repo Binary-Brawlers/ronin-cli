@@ -1,14 +1,26 @@
+//! `ronin` command-line entry point: argument parsing, subcommands, and
+//! plain-terminal presentation over the `ronin_runtime` library.
+
+// Project rule: every `Option`/`Result` is handled with explicit `match` /
+// `if let`; the `?` operator and `unwrap*`/`expect*` helpers are not used.
+// These lints only ever suggest those forbidden forms.
+#![allow(
+    clippy::question_mark,
+    clippy::manual_unwrap_or,
+    clippy::manual_unwrap_or_default
+)]
+
 use clap::{Parser, Subcommand};
 use ronin_runtime::{
     auth::{begin_device_login, CredentialManager},
     client::RoninApiClient,
-    config::{load_config, PermissionMode, RoninConfig},
-    harness::{HarnessKind, HarnessRegistry},
-    permissions::PermissionController,
+    config::{load_config_with_overrides, RoninConfig, ThemeMode},
+    harness::{HarnessKind, HarnessRegistry, HarnessStatus},
+    permissions::{resolve_permission_mode, PermissionController},
     run::{run_prompt, RunEvent, RunOutcome, RunRequest},
     storage::{
-        load_credentials_for, save_credentials, Credentials, LocalSession, SessionScanEntry,
-        SessionState, SessionStore,
+        load_credentials_for, save_credentials_for, user_home_dir, Credentials, LocalSession,
+        SessionScanEntry, SessionState, SessionStore,
     },
     terminal::TerminalPermissionAuthorizer,
     tui,
@@ -17,11 +29,19 @@ use ronin_runtime::{
 use std::{
     env,
     io::{self, IsTerminal, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+use unicode_width::UnicodeWidthStr;
+
+fn parse_max_credits(input: &str) -> Result<f64, String> {
+    match input.parse::<f64>() {
+        Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
+        _ => Err("--max-credits must be a finite number greater than zero".into()),
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -34,7 +54,7 @@ struct Cli {
     prompt: Option<String>,
     #[arg(short, long)]
     model: Option<String>,
-    #[arg(long)]
+    #[arg(long, value_parser = parse_max_credits, allow_negative_numbers = true)]
     max_credits: Option<f64>,
     #[arg(long)]
     api_url: Option<String>,
@@ -144,6 +164,8 @@ enum PermissionCommands {
     },
 }
 
+const SETUP_HINT: &str = "run `ronin login`, or `ronin providers setup codex|claude|opencode`";
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -157,349 +179,266 @@ async fn main() {
         std::process::exit(1)
     }
 }
+
+/// ANSI styling for stdout, enabled only on a TTY without `NO_COLOR`.
+#[derive(Clone, Copy)]
+struct Paint {
+    color: bool,
+    /// Whether stdout is a terminal; next-step hints are only for humans.
+    tty: bool,
+}
+
+impl Paint {
+    fn stdout() -> Self {
+        let tty = io::stdout().is_terminal();
+        let no_color = match env::var_os("NO_COLOR") {
+            Some(value) => !value.is_empty(),
+            None => false,
+        };
+        Self {
+            color: tty && !no_color,
+            tty,
+        }
+    }
+
+    fn wrap(self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(self, text: &str) -> String {
+        self.wrap("1", text)
+    }
+
+    fn dim(self, text: &str) -> String {
+        self.wrap("2", text)
+    }
+
+    fn green(self, text: &str) -> String {
+        self.wrap("32", text)
+    }
+
+    fn yellow(self, text: &str) -> String {
+        self.wrap("33", text)
+    }
+
+    fn red(self, text: &str) -> String {
+        self.wrap("31", text)
+    }
+
+    fn cyan(self, text: &str) -> String {
+        self.wrap("36", text)
+    }
+
+    fn hint(self, text: &str) {
+        if self.tty {
+            println!("{} {}", self.cyan("→"), self.dim(text));
+        }
+    }
+}
+
+/// Pads `text` with spaces to `width` terminal cells.
+fn pad(text: &str, width: usize) -> String {
+    let used = UnicodeWidthStr::width(text);
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+fn check_row(paint: Paint, check: Check, label: &str, value: &str) {
+    let mark = match check {
+        Check::Ok => paint.green("✓"),
+        Check::Warn => paint.yellow("!"),
+        Check::Fail => paint.red("✗"),
+        Check::Skip => paint.dim("·"),
+    };
+    println!("  {mark} {} {value}", paint.bold(&pad(label, 15)));
+}
+
+fn provider_state(status: &HarnessStatus) -> (Check, &'static str) {
+    if status.authenticated {
+        (Check::Ok, "ready")
+    } else if status.installed {
+        (Check::Warn, "login required")
+    } else {
+        (Check::Skip, "not installed")
+    }
+}
+
 async fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    let paint = Paint::stdout();
     if matches!(&cli.command, Some(Commands::Update)) {
-        return match update::update().await.map_err(|e| e.to_string())? {
-            UpdateOutcome::Updated { from, to } => {
-                println!("Updated Ronin from v{from} to v{to}.");
-                Ok(())
-            }
-            UpdateOutcome::Current { version } => {
-                println!("Ronin v{version} is already up to date.");
-                Ok(())
-            }
-        };
+        return run_update().await;
     }
     if cli.command.is_none()
         && cli.prompt.is_none()
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && io::stderr().is_terminal()
-        && offer_startup_update().await?
     {
-        return Ok(());
+        match offer_startup_update().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
     }
-    let cwd = env::current_dir().map_err(|e| e.to_string())?;
-    let home = home();
+    let cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => return Err(error.to_string()),
+    };
+    let home = user_home_dir();
     if cli.continue_session && cli.resume.is_some() {
         return Err("Use either --continue or --resume, not both.".into());
     }
-    if let Some(url) = &cli.api_url {
-        env::set_var("RONIN_API_URL", url)
-    }
-    let config = load_config(&cwd, &home).map_err(|e| e.to_string())?;
+    let config = match load_config_with_overrides(&cwd, &home, cli.api_url.as_deref()) {
+        Ok(config) => config,
+        Err(error) => return Err(error.to_string()),
+    };
     let web_search = config.web_search && !cli.no_web_search;
     let ronin_credentials = load_credentials_for(&home, &config.api_url);
     let ronin_authenticated = ronin_credentials.access_token.is_some()
         || ronin_credentials.refresh_token.is_some()
         || ronin_credentials.dev_user_id.is_some();
     let manager = Arc::new(CredentialManager::new(&config.api_url, &home));
-    let harnesses = Arc::new(HarnessRegistry::new(&home, &cwd, config.permission_mode));
+    let permission_mode =
+        resolve_permission_mode(config.permission_mode, cli.dangerously_skip_permissions);
+    let harnesses = Arc::new(HarnessRegistry::new(&home, &cwd, permission_mode));
     let client = RoninApiClient::new(&config.api_url, manager.clone())
         .with_harnesses(harnesses.clone())
         .with_hosted_enabled(ronin_authenticated);
     match cli.command {
         Some(Commands::Login { dev_user }) => {
-            if let Some(id) = dev_user {
-                save_credentials(
-                    &home,
-                    &Credentials {
-                        dev_user_id: Some(id.clone()),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                println!("Stored dev user {id}.")
-            } else {
-                let login = begin_device_login(
-                    &config.api_url,
-                    &home,
-                    ronin_runtime::client::ClientIdentity::cli(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                let info = login.info();
-                println!(
-                    "Open {}",
-                    info.verification_uri_complete
-                        .as_deref()
-                        .unwrap_or(&info.verification_uri)
-                );
-                println!("Confirm code: {}", info.user_code);
-                eprintln!("Waiting for authorization…");
-                login
-                    .complete(CancellationToken::new())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                println!("Logged in successfully.")
-            }
-            return Ok(());
+            return login(&home, &config, dev_user, paint).await;
         }
         Some(Commands::Logout) => {
-            manager.logout().await.map_err(|e| e.to_string())?;
-            println!("Logged out.");
-            return Ok(());
+            return match manager.logout().await {
+                Ok(()) => {
+                    println!("{}", paint.green("Logged out."));
+                    Ok(())
+                }
+                Err(error) if error.code == "remote_logout_failed" => {
+                    println!("{}", paint.green("Logged out locally."));
+                    eprintln!(
+                        "Note: local credentials were cleared, but the Ronin server could not be reached to revoke the session ({}).",
+                        error.message
+                    );
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            };
         }
         Some(Commands::Doctor) => {
-            let mut failed = false;
-            println!("Rust: ok ({})", env!("CARGO_PKG_VERSION"));
-            let provider_statuses = harnesses.statuses().await;
-            let external_authenticated =
-                provider_statuses.iter().any(|status| status.authenticated);
-            if !ronin_authenticated && !external_authenticated {
-                println!("Credentials: missing");
-                failed = true
-            } else if ronin_authenticated {
-                println!("Ronin credentials: ok")
-            } else {
-                println!("Ronin credentials: not configured (using local harnesses)")
-            }
-            if ronin_authenticated && client.health().await {
-                println!("API: ok")
-            } else if ronin_authenticated {
-                println!("API: unreachable");
-                failed = true
-            } else {
-                println!("API: skipped")
-            }
-            if ronin_authenticated {
-                match client.balance().await {
-                    Ok(v) => println!("Balance: {}", v.display),
-                    Err(e) => {
-                        println!("Balance: {e}");
-                        failed = true
-                    }
-                }
-            }
-            for status in provider_statuses {
-                println!(
-                    "Provider {:<8}: {} ({})",
-                    status.kind.id(),
-                    if status.authenticated {
-                        "ready"
-                    } else if status.installed {
-                        "login required"
-                    } else {
-                        "not installed"
-                    },
-                    status.detail
-                );
-            }
-            match client.models().await {
-                Ok(v) => println!("Models: {} available", v.len()),
-                Err(e) => {
-                    println!("Models: {e}");
-                    failed = true
-                }
-            }
-            println!("Search: native Rust engine");
-            if failed {
-                return Err("Doctor found one or more problems.".into());
-            }
-            return Ok(());
+            return doctor(&client, &harnesses, &config, ronin_authenticated, paint).await;
         }
         Some(Commands::Providers { command }) => {
-            if let Some(ProviderCommands::Setup { provider }) = command {
-                let kind = HarnessKind::parse(&provider).ok_or_else(|| {
-                    "Unknown provider. Expected codex, claude, or opencode.".to_string()
-                })?;
-                harnesses.setup(kind).await?;
-                println!("{} is authenticated.", kind.id());
-            } else {
-                for status in harnesses.statuses().await {
-                    println!(
-                        "{:<8} {:<15} {}",
-                        status.kind.id(),
-                        if status.authenticated {
-                            "ready"
-                        } else if status.installed {
-                            "login required"
-                        } else {
-                            "not installed"
-                        },
-                        status.detail
-                    );
-                }
-            }
-            return Ok(());
+            return providers(&harnesses, command, paint).await;
         }
         Some(Commands::Models { tools_only }) => {
-            for m in client.models().await.map_err(|e| e.to_string())? {
-                if tools_only && !m.supports_tools {
-                    continue;
-                }
-                println!(
-                    "{:<42} {:<24} {}{}",
-                    m.model_id,
-                    m.display_name,
-                    if m.supports_tools {
-                        "tools"
-                    } else {
-                        "no-tools"
-                    },
-                    m.credit_price_micro
-                        .map(|p| format!(" · {p} µc/token"))
-                        .unwrap_or_default()
-                )
-            }
-            return Ok(());
+            return list_models(&client, &config, tools_only, paint).await;
         }
         Some(Commands::Sessions { all, json, command }) => {
             let store = SessionStore::new(&home);
             if let Some(command) = command {
-                handle_session_command(&store, &cwd, command)?;
-                return Ok(());
+                return handle_session_command(&store, &cwd, command, paint);
             }
-            let list = store.list((!all).then_some(cwd.as_path()));
-            if json {
-                let summaries = list.iter().map(session_json).collect::<Vec<_>>();
-                println!(
-                    "{}",
-                    serde_json::to_string(&summaries).map_err(|error| error.to_string())?
-                )
-            } else {
-                if list.is_empty() {
-                    println!(
-                        "{}",
-                        if all {
-                            "No local sessions."
-                        } else {
-                            "No local sessions for this workspace."
-                        }
-                    );
-                    return Ok(());
-                }
-                for s in list {
-                    println!(
-                        "{}  {:<11} {}",
-                        s.id,
-                        state_name(&s.state),
-                        s.title.as_deref().unwrap_or("Untitled session")
-                    );
-                    println!(
-                        "  {} · {} · {} rounds · {} compactions · {:.4} credits",
-                        s.updated_at,
-                        s.model,
-                        s.rounds,
-                        s.compaction_count,
-                        s.cost_micro as f64 / 1_000_000.0
-                    );
-                    println!("  {}", s.cwd);
-                }
-            }
-            return Ok(());
+            return list_sessions(&store, &cwd, all, json, paint);
         }
         Some(Commands::Permissions { command }) => {
-            let policy = PermissionController::new(
-                &cwd,
-                &home,
-                config.clone(),
-                false,
-                io::stdin().is_terminal() && io::stderr().is_terminal(),
-            )?;
-            for warning in policy.take_warnings() {
-                eprintln!("Warning: {warning}");
-            }
-            match command {
-                PermissionCommands::List { all, json } => {
-                    let cwd = fs_canonical_string(&cwd)?;
-                    let grants = policy
-                        .grants()
-                        .into_iter()
-                        .filter(|grant| all || grant.workspace_path == cwd)
-                        .collect::<Vec<_>>();
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string(&grants).map_err(|error| error.to_string())?
-                        );
-                    } else if grants.is_empty() {
-                        println!(
-                            "No stored permission grants{}.",
-                            if all { "" } else { " for this workspace" }
-                        );
-                    } else {
-                        for grant in grants {
-                            println!("{}  {:<7} {}", grant.id, grant.kind, grant.value);
-                            println!("  {}", grant.workspace_path);
-                        }
-                    }
-                }
-                PermissionCommands::Revoke { id } => {
-                    if !policy.revoke_grant(&id)? {
-                        return Err(format!("Permission grant {id} was not found."));
-                    }
-                    println!("Revoked permission grant {id}.");
-                }
-                PermissionCommands::Reset { workspace } => {
-                    if !workspace {
-                        return Err(
-                            "Pass --workspace to reset grants for the current workspace.".into(),
-                        );
-                    }
-                    let removed = policy.reset_workspace()?;
-                    println!("Removed {removed} permission grant(s) for this workspace.");
-                }
-            }
-            return Ok(());
+            return permissions(&cwd, &home, &config, command, paint);
         }
-        Some(Commands::Update) => unreachable!("update handled before configuration"),
+        Some(Commands::Update) => return run_update().await,
         None => {}
     }
     let store = Arc::new(SessionStore::new(&home));
-    let session = resolve_session(&store, &cwd, cli.continue_session, cli.resume.as_deref())?;
-    if cli.prompt.is_none() {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(
-                "Interactive mode requires a TTY. Use ronin -p \"...\" for scripts and pipes."
-                    .into(),
-            );
+    let session = match resolve_session(
+        &store,
+        &cwd,
+        cli.continue_session,
+        cli.resume.as_deref(),
+        config.theme,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(error) => return Err(error),
+    };
+    let mut prompt = match cli.prompt {
+        Some(prompt) => prompt,
+        None => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(
+                    "Interactive mode requires a TTY. Use ronin -p \"...\" for scripts and pipes."
+                        .into(),
+                );
+            }
+            let model = match cli.model {
+                Some(model) => Some(model),
+                None => match session.as_ref() {
+                    Some(session) => Some(session.model.clone()),
+                    None => config.default_model.clone(),
+                },
+            };
+            let code = match tui::run_tui(
+                client,
+                config,
+                store,
+                &cwd,
+                model,
+                session,
+                cli.max_credits,
+                cli.api_url,
+                cli.dangerously_skip_permissions,
+                web_search,
+            )
+            .await
+            {
+                Ok(code) => code,
+                Err(error) => return Err(error),
+            };
+            if code != 0 {
+                std::process::exit(code)
+            }
+            return Ok(());
         }
-        let model = cli
-            .model
-            .or_else(|| session.as_ref().map(|s| s.model.clone()))
-            .or(config.default_model.clone());
-        let code = tui::run_tui(
-            client,
-            config,
-            store,
-            &cwd,
-            model,
-            session,
-            cli.max_credits,
-            cli.dangerously_skip_permissions,
-            web_search,
-        )
-        .await?;
-        if code != 0 {
-            std::process::exit(code)
-        }
-        return Ok(());
-    }
-    let model = cli
-        .model
-        .or_else(|| session.as_ref().map(|s| s.model.clone()))
-        .or(config.default_model.clone())
-        .ok_or("No model selected. Pass --model or set default_model in ronin.toml.")?;
-    let mut prompt = cli.prompt.unwrap();
+    };
+    let model = match cli.model {
+        Some(model) => model,
+        None => match session.as_ref() {
+            Some(session) => session.model.clone(),
+            None => match config.default_model.clone() {
+                Some(model) => model,
+                None => {
+                    return Err(
+                        "No model selected. Pass --model <id> or set default_model in ronin.toml; run `ronin models` to list options."
+                            .into(),
+                    )
+                }
+            },
+        },
+    };
     if !io::stdin().is_terminal() {
         let mut piped = String::new();
-        io::stdin()
-            .read_to_string(&mut piped)
-            .map_err(|e| e.to_string())?;
+        if let Err(error) = io::stdin().read_to_string(&mut piped) {
+            return Err(error.to_string());
+        }
         if !piped.trim().is_empty() {
             prompt.push_str("\n\n<stdin>\n");
             prompt.push_str(piped.trim());
             prompt.push_str("\n</stdin>")
         }
     }
-    let permission_mode = if cli.dangerously_skip_permissions {
-        PermissionMode::Yolo
-    } else {
-        config.permission_mode
-    };
-    let policy = Arc::new(PermissionController::new(
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let policy = match PermissionController::new(
         &cwd,
         &home,
         RoninConfig {
@@ -507,45 +446,39 @@ async fn run() -> Result<(), String> {
             ..config.clone()
         },
         cli.dangerously_skip_permissions,
-        io::stdin().is_terminal() && io::stderr().is_terminal(),
-    )?);
+        interactive,
+    ) {
+        Ok(policy) => Arc::new(policy),
+        Err(error) => return Err(error),
+    };
     for warning in policy.take_warnings() {
         eprintln!("Warning: {warning}");
     }
-    let authorizer = Arc::new(TerminalPermissionAuthorizer::new(
-        policy,
-        io::stdin().is_terminal() && io::stderr().is_terminal(),
-    ));
+    let authorizer = Arc::new(TerminalPermissionAuthorizer::new(policy, interactive));
     let json_output = cli.output_format == "json";
     let (event_tx, render_task) = if json_output {
         (None, None)
     } else {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    RunEvent::Agent(ronin_agent_core::AgentLoopEvent::Delta(text)) => {
-                        print!("{text}");
-                        let _ = io::stdout().flush();
-                    }
-                    RunEvent::Agent(ronin_agent_core::AgentLoopEvent::ToolStart(name, _, _)) => {
-                        eprintln!("\n→ {name}")
-                    }
-                    RunEvent::Agent(ronin_agent_core::AgentLoopEvent::ToolEnd(
-                        name,
-                        _,
-                        error,
-                        _,
-                        _,
-                        _,
-                    )) => eprintln!("{} {name}", if error { "✗" } else { "✓" }),
-                    _ => {}
-                }
-            }
-        });
-        (Some(tx), Some(task))
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Some(tx), Some(tokio::spawn(render_print_events(rx))))
     };
-    let outcome = run_prompt(
+    // Ctrl+C cancels the run cooperatively so remote generations, tool
+    // subprocesses, and checkpoints shut down cleanly; a second Ctrl+C quits.
+    let cancel = CancellationToken::new();
+    let signal_task = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            eprintln!("\nInterrupting… press Ctrl+C again to force quit.");
+            cancel.cancel();
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        })
+    };
+    let result = run_prompt(
         client,
         &config,
         store,
@@ -556,7 +489,7 @@ async fn run() -> Result<(), String> {
             dangerous: cli.dangerously_skip_permissions,
             cwd: &cwd,
             session,
-            cancel: None,
+            cancel: Some(cancel),
             event_tx,
             authorizer: Some(authorizer),
             web_search,
@@ -564,13 +497,450 @@ async fn run() -> Result<(), String> {
             source: "cli",
         },
     )
-    .await?;
+    .await;
+    signal_task.abort();
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(error),
+    };
     if let Some(task) = render_task {
         let _ = task.await;
     }
     print_outcome(&outcome, json_output, !json_output);
     if outcome.code != 0 {
         std::process::exit(outcome.code)
+    }
+    Ok(())
+}
+
+/// Streams answer text to stdout and tool activity to stderr in `-p` mode.
+async fn render_print_events(mut rx: tokio::sync::mpsc::UnboundedReceiver<RunEvent>) {
+    use ronin_agent_core::AgentLoopEvent;
+    while let Some(event) = rx.recv().await {
+        match event {
+            RunEvent::Agent(AgentLoopEvent::Delta(text)) => {
+                print!("{text}");
+                let _ = io::stdout().flush();
+            }
+            RunEvent::Agent(AgentLoopEvent::ToolStart(name, _, _)) => eprintln!("\n→ {name}"),
+            RunEvent::Agent(AgentLoopEvent::ToolEnd(name, _, error, _, _, _)) => {
+                eprintln!("{} {name}", if error { "✗" } else { "✓" })
+            }
+            RunEvent::CompactionStarted { model } => {
+                eprintln!("\n↻ Compacting context with {model}…")
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn run_update() -> Result<(), String> {
+    match update::update().await {
+        Ok(UpdateOutcome::Updated { from, to }) => {
+            println!("Updated Ronin from v{from} to v{to}.");
+            Ok(())
+        }
+        Ok(UpdateOutcome::Current { version }) => {
+            println!("Ronin v{version} is already up to date.");
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn login(
+    home: &Path,
+    config: &RoninConfig,
+    dev_user: Option<String>,
+    paint: Paint,
+) -> Result<(), String> {
+    if let Some(id) = dev_user {
+        // Saving per API URL also removes a stale keychain login that would
+        // otherwise shadow the development identity.
+        let credentials = Credentials {
+            dev_user_id: Some(id.clone()),
+            ..Default::default()
+        };
+        if let Err(error) = save_credentials_for(home, &config.api_url, &credentials) {
+            return Err(error.to_string());
+        }
+        println!("Stored dev user {}.", paint.bold(&id));
+        return Ok(());
+    }
+    let login = match begin_device_login(
+        &config.api_url,
+        home,
+        ronin_runtime::client::ClientIdentity::cli(),
+    )
+    .await
+    {
+        Ok(login) => login,
+        Err(error) => return Err(error.to_string()),
+    };
+    let info = login.info();
+    let url = match info.verification_uri_complete.as_deref() {
+        Some(url) => url,
+        None => &info.verification_uri,
+    };
+    println!("Open {}", paint.cyan(url));
+    println!("Confirm code: {}", paint.bold(&info.user_code));
+    eprintln!("Waiting for authorization…");
+    if let Err(error) = login.complete(CancellationToken::new()).await {
+        return Err(error.to_string());
+    }
+    println!("{}", paint.green("Logged in successfully."));
+    Ok(())
+}
+
+async fn doctor(
+    client: &RoninApiClient,
+    harnesses: &HarnessRegistry,
+    config: &RoninConfig,
+    ronin_authenticated: bool,
+    paint: Paint,
+) -> Result<(), String> {
+    let mut failed = false;
+    let mut next_steps: Vec<String> = Vec::new();
+    println!("{}", paint.bold("Ronin doctor"));
+    println!();
+    check_row(
+        paint,
+        Check::Ok,
+        "CLI",
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+    );
+    let provider_statuses = harnesses.statuses().await;
+    let external_authenticated = provider_statuses.iter().any(|status| status.authenticated);
+    if ronin_authenticated {
+        check_row(paint, Check::Ok, "Credentials", "Ronin account");
+    } else if external_authenticated {
+        check_row(
+            paint,
+            Check::Warn,
+            "Credentials",
+            "no Ronin login (using local harnesses)",
+        );
+    } else {
+        check_row(paint, Check::Fail, "Credentials", "missing");
+        next_steps.push(format!("To get started, {SETUP_HINT}."));
+        failed = true;
+    }
+    if ronin_authenticated {
+        if client.health().await {
+            check_row(
+                paint,
+                Check::Ok,
+                "API",
+                &format!("reachable ({})", config.api_url),
+            );
+        } else {
+            check_row(
+                paint,
+                Check::Fail,
+                "API",
+                &format!("unreachable ({})", config.api_url),
+            );
+            next_steps.push("Check your network or the api_url setting.".into());
+            failed = true;
+        }
+        match client.balance().await {
+            Ok(balance) => check_row(paint, Check::Ok, "Balance", &balance.display),
+            Err(error) => {
+                check_row(paint, Check::Fail, "Balance", &error.to_string());
+                failed = true;
+            }
+        }
+    } else {
+        check_row(paint, Check::Skip, "API", "skipped (not logged in)");
+    }
+    for status in &provider_statuses {
+        let (check, state) = provider_state(status);
+        check_row(
+            paint,
+            check,
+            &format!("Provider {}", status.kind.id()),
+            &format!("{state} {}", paint.dim(&format!("({})", status.detail))),
+        );
+        if check == Check::Warn {
+            next_steps.push(format!(
+                "Authenticate {0} with `ronin providers setup {0}`.",
+                status.kind.id()
+            ));
+        }
+    }
+    match client.models().await {
+        Ok(models) => {
+            let tool_capable = models.iter().filter(|model| model.supports_tools).count();
+            check_row(
+                paint,
+                if tool_capable > 0 {
+                    Check::Ok
+                } else {
+                    Check::Warn
+                },
+                "Models",
+                &format!("{} available ({tool_capable} tool-capable)", models.len()),
+            );
+        }
+        Err(error) => {
+            check_row(paint, Check::Fail, "Models", &error.to_string());
+            failed = true;
+        }
+    }
+    match &config.default_model {
+        Some(model) => check_row(paint, Check::Ok, "Default model", model),
+        None => {
+            check_row(
+                paint,
+                Check::Warn,
+                "Default model",
+                "not set (you'll pick one at startup)",
+            );
+            next_steps.push(
+                "Set default_model in ~/.ronin/config.toml or ronin.toml, or pass --model <id>."
+                    .into(),
+            );
+        }
+    }
+    check_row(paint, Check::Ok, "Search", "native Rust engine");
+    if !next_steps.is_empty() {
+        println!();
+        println!("{}", paint.bold("Next steps"));
+        for step in &next_steps {
+            println!("  {} {step}", paint.cyan("→"));
+        }
+    }
+    if failed {
+        return Err("Doctor found one or more problems.".into());
+    }
+    Ok(())
+}
+
+async fn providers(
+    harnesses: &HarnessRegistry,
+    command: Option<ProviderCommands>,
+    paint: Paint,
+) -> Result<(), String> {
+    if let Some(ProviderCommands::Setup { provider }) = command {
+        let Some(kind) = HarnessKind::parse(&provider) else {
+            return Err("Unknown provider. Expected codex, claude, or opencode.".into());
+        };
+        if let Err(error) = harnesses.setup(kind).await {
+            return Err(error);
+        }
+        println!("{} {} is authenticated.", paint.green("✓"), kind.id());
+        return Ok(());
+    }
+    let statuses = harnesses.statuses().await;
+    for status in &statuses {
+        let (check, state) = provider_state(status);
+        let state_text = pad(state, 15);
+        let styled_state = match check {
+            Check::Ok => paint.green(&state_text),
+            Check::Warn => paint.yellow(&state_text),
+            Check::Fail | Check::Skip => paint.dim(&state_text),
+        };
+        println!(
+            "{} {styled_state} {}",
+            paint.bold(&pad(status.kind.id(), 9)),
+            paint.dim(&status.detail)
+        );
+    }
+    if !statuses.iter().any(|status| status.authenticated) {
+        paint.hint("Set one up with `ronin providers setup codex|claude|opencode`.");
+    }
+    Ok(())
+}
+
+async fn list_models(
+    client: &RoninApiClient,
+    config: &RoninConfig,
+    tools_only: bool,
+    paint: Paint,
+) -> Result<(), String> {
+    let models = match client.models().await {
+        Ok(models) => models,
+        Err(error) => return Err(error.to_string()),
+    };
+    let shown: Vec<_> = models
+        .iter()
+        .filter(|model| !tools_only || model.supports_tools)
+        .collect();
+    if shown.is_empty() {
+        println!("No models available.");
+        paint.hint(&format!("To add models, {SETUP_HINT}."));
+        return Ok(());
+    }
+    let id_width = shown
+        .iter()
+        .map(|model| UnicodeWidthStr::width(model.model_id.as_str()))
+        .fold(0, usize::max)
+        .min(48);
+    let name_width = shown
+        .iter()
+        .map(|model| UnicodeWidthStr::width(model.display_name.as_str()))
+        .fold(0, usize::max)
+        .min(28);
+    for model in &shown {
+        let is_default = config.default_model.as_deref() == Some(model.model_id.as_str());
+        let id = pad(&model.model_id, id_width);
+        let tools = if model.supports_tools {
+            paint.green("tools   ")
+        } else {
+            paint.dim("no-tools")
+        };
+        let price = match model.credit_price_micro {
+            Some(price) => format!(" · {price} µc/token"),
+            None => String::new(),
+        };
+        println!(
+            "{} {} {tools} {}{}",
+            if is_default { paint.bold(&id) } else { id },
+            pad(&model.display_name, name_width),
+            paint.dim(&format!("{}k ctx{price}", model.context_window / 1000)),
+            if is_default {
+                paint.cyan(" (default)")
+            } else {
+                String::new()
+            }
+        )
+    }
+    if config.default_model.is_none() {
+        paint.hint("Set default_model in ~/.ronin/config.toml, or pass --model <id>.");
+    }
+    Ok(())
+}
+
+fn list_sessions(
+    store: &SessionStore,
+    cwd: &Path,
+    all: bool,
+    json: bool,
+    paint: Paint,
+) -> Result<(), String> {
+    let list = store.list((!all).then_some(cwd));
+    if json {
+        let summaries = list.iter().map(session_json).collect::<Vec<_>>();
+        return match serde_json::to_string(&summaries) {
+            Ok(text) => {
+                println!("{text}");
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    if list.is_empty() {
+        println!(
+            "{}",
+            if all {
+                "No local sessions."
+            } else {
+                "No local sessions for this workspace."
+            }
+        );
+        paint.hint("Start one with `ronin`, or list every workspace with `ronin sessions --all`.");
+        return Ok(());
+    }
+    for session in &list {
+        let state = pad(state_name(&session.state), 11);
+        let state = match session.state {
+            SessionState::Active => paint.green(&state),
+            SessionState::Completed => paint.dim(&state),
+            SessionState::Interrupted => paint.yellow(&state),
+        };
+        println!(
+            "{}  {state} {}",
+            paint.cyan(&session.id),
+            paint.bold(title_or_untitled(&session.title))
+        );
+        println!(
+            "  {}",
+            paint.dim(&format!(
+                "{} · {} · {} rounds · {} compactions · {:.4} credits",
+                session.updated_at,
+                session.model,
+                session.rounds,
+                session.compaction_count,
+                session.cost_micro as f64 / 1_000_000.0
+            ))
+        );
+        println!("  {}", paint.dim(&session.cwd));
+    }
+    paint.hint("Resume with `ronin --resume <id>`, or `ronin --resume` to pick interactively.");
+    Ok(())
+}
+
+fn permissions(
+    cwd: &Path,
+    home: &Path,
+    config: &RoninConfig,
+    command: PermissionCommands,
+    paint: Paint,
+) -> Result<(), String> {
+    let policy = match PermissionController::new(
+        cwd,
+        home,
+        config.clone(),
+        false,
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
+    ) {
+        Ok(policy) => policy,
+        Err(error) => return Err(error),
+    };
+    for warning in policy.take_warnings() {
+        eprintln!("Warning: {warning}");
+    }
+    match command {
+        PermissionCommands::List { all, json } => {
+            let workspace = match fs_canonical_string(cwd) {
+                Ok(workspace) => workspace,
+                Err(error) => return Err(error),
+            };
+            let grants = policy
+                .grants()
+                .into_iter()
+                .filter(|grant| all || grant.workspace_path == workspace)
+                .collect::<Vec<_>>();
+            if json {
+                match serde_json::to_string(&grants) {
+                    Ok(text) => println!("{text}"),
+                    Err(error) => return Err(error.to_string()),
+                }
+            } else if grants.is_empty() {
+                println!(
+                    "No stored permission grants{}.",
+                    if all { "" } else { " for this workspace" }
+                );
+                paint.hint("Grants are added when you answer \"always\" to a permission prompt.");
+            } else {
+                for grant in &grants {
+                    println!(
+                        "{}  {} {}",
+                        paint.cyan(&grant.id),
+                        paint.bold(&pad(&grant.kind.to_string(), 7)),
+                        grant.value
+                    );
+                    println!("  {}", paint.dim(&grant.workspace_path));
+                }
+                paint.hint("Revoke one with `ronin permissions revoke <id>`.");
+            }
+        }
+        PermissionCommands::Revoke { id } => match policy.revoke_grant(&id) {
+            Ok(true) => println!("Revoked permission grant {id}."),
+            Ok(false) => return Err(format!("Permission grant {id} was not found.")),
+            Err(error) => return Err(error),
+        },
+        PermissionCommands::Reset { workspace } => {
+            if !workspace {
+                return Err("Pass --workspace to reset grants for the current workspace.".into());
+            }
+            match policy.reset_workspace() {
+                Ok(removed) => {
+                    println!("Removed {removed} permission grant(s) for this workspace.")
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
     Ok(())
 }
@@ -589,11 +959,13 @@ async fn offer_startup_update() -> Result<bool, String> {
     eprintln!();
     eprintln!("A new Ronin version is available: v{current} → v{latest}");
     eprint!("Install it now? [y/N] ");
-    io::stderr().flush().map_err(|error| error.to_string())?;
+    if let Err(error) = io::stderr().flush() {
+        return Err(error.to_string());
+    }
     let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|error| error.to_string())?;
+    if let Err(error) = io::stdin().read_line(&mut answer) {
+        return Err(error.to_string());
+    }
     if !accepts_update(&answer) {
         eprintln!("Skipped. Run `ronin update` whenever you're ready.");
         return Ok(false);
@@ -622,7 +994,10 @@ fn accepts_update(answer: &str) -> bool {
 }
 
 fn restart_updated_cli() -> Result<bool, String> {
-    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let executable = match env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => return Err(error.to_string()),
+    };
     let arguments = env::args_os().skip(1).collect::<Vec<_>>();
     #[cfg(unix)]
     {
@@ -634,11 +1009,13 @@ fn restart_updated_cli() -> Result<bool, String> {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new(executable)
+        match std::process::Command::new(executable)
             .args(arguments)
             .spawn()
-            .map_err(|error| format!("Ronin was updated but could not restart: {error}"))?;
-        Ok(true)
+        {
+            Ok(_) => Ok(true),
+            Err(error) => Err(format!("Ronin was updated but could not restart: {error}")),
+        }
     }
 }
 
@@ -689,15 +1066,14 @@ fn print_outcome(outcome: &RunOutcome, json: bool, streamed: bool) {
             if outcome.commands.len() == 1 { "" } else { "s" }
         );
     }
+    let context = match outcome.result.context_percent {
+        Some(percent) => format!(" · {:.1}% context", percent * 100.0),
+        None => String::new(),
+    };
     eprintln!(
-        "\n{} round(s) · {:.4} credits{} · {}",
+        "\n{} round(s) · {:.4} credits{context} · {}",
         outcome.result.rounds,
         outcome.invocation_cost_micro as f64 / 1_000_000.0,
-        outcome
-            .result
-            .context_percent
-            .map(|percent| format!(" · {:.1}% context", percent * 100.0))
-            .unwrap_or_default(),
         stop_reason_name(&outcome.result.stop_reason)
     );
 }
@@ -714,19 +1090,26 @@ fn stop_reason_name(reason: &ronin_agent_core::AgentStopReason) -> &'static str 
     }
 }
 
-fn resolve_session(
+async fn resolve_session(
     store: &SessionStore,
     cwd: &Path,
     cont: bool,
     resume: Option<&str>,
+    theme: ThemeMode,
 ) -> Result<Option<LocalSession>, String> {
     let session = if let Some(id) = resume {
         let id = if id.is_empty() {
-            pick_session(store, cwd)?
+            match pick_session(store, cwd, theme).await {
+                Ok(id) => id,
+                Err(error) => return Err(error),
+            }
         } else {
             id.to_string()
         };
-        Some(store.load(&id).map_err(|e| e.to_string())?)
+        match store.load(&id) {
+            Ok(session) => Some(session),
+            Err(error) => return Err(error.to_string()),
+        }
     } else if cont {
         store.latest(cwd)
     } else {
@@ -746,11 +1129,11 @@ fn resolve_session(
                 s.cwd,
                 cwd.display()
             );
-            io::stderr().flush().ok();
+            let _ = io::stderr().flush();
             let mut line = String::new();
-            io::stdin()
-                .read_line(&mut line)
-                .map_err(|e| e.to_string())?;
+            if let Err(error) = io::stdin().read_line(&mut line) {
+                return Err(error.to_string());
+            }
             if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 return Err("Session resume cancelled.".into());
             }
@@ -759,88 +1142,68 @@ fn resolve_session(
     Ok(session)
 }
 
-fn pick_session(store: &SessionStore, cwd: &Path) -> Result<String, String> {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Err("--resume without a session ID requires an interactive terminal.".into());
-    }
-    let sessions = store.list(Some(cwd));
-    if sessions.is_empty() {
-        return Err("No local session exists for this workspace.".into());
-    }
-    eprintln!("Select a session to resume:");
-    for (index, session) in sessions.iter().enumerate() {
-        eprintln!(
-            "  {}) {} · {} · {}",
-            index + 1,
-            session.title.as_deref().unwrap_or("Untitled session"),
-            session.model,
-            session.updated_at
+/// Opens the interactive session picker for `--resume` without an ID.
+async fn pick_session(
+    store: &SessionStore,
+    cwd: &Path,
+    theme: ThemeMode,
+) -> Result<String, String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "--resume without a session ID requires an interactive terminal. Run `ronin sessions` to list IDs."
+                .into(),
         );
-        eprintln!("     {}", session.id);
     }
-    eprint!("Session [1-{}]: ", sessions.len());
-    io::stderr().flush().map_err(|error| error.to_string())?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|error| error.to_string())?;
-    let index = answer
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|value| (1..=sessions.len()).contains(value))
-        .ok_or("Session selection cancelled or invalid.")?;
-    Ok(sessions[index - 1].id.clone())
+    match tui::pick_session_interactive(store, cwd, theme).await {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err("Session selection cancelled.".into()),
+        Err(error) => Err(error),
+    }
 }
 
 fn handle_session_command(
     store: &SessionStore,
     cwd: &Path,
     command: SessionCommands,
+    paint: Paint,
 ) -> Result<(), String> {
     match command {
-        SessionCommands::Rename { id, title } => {
-            let session = store
-                .rename(&id, &title)
-                .map_err(|error| error.to_string())?;
-            println!(
+        SessionCommands::Rename { id, title } => match store.rename(&id, &title) {
+            Ok(session) => println!(
                 "Renamed session {} to {}.",
                 session.id,
-                session.title.as_deref().unwrap_or("Untitled session")
-            );
-        }
-        SessionCommands::Fork { id } => {
-            let session = store.fork(&id).map_err(|error| error.to_string())?;
-            println!("Forked session {id} as {}.", session.id);
-        }
-        SessionCommands::Archive { id } => {
-            store
-                .set_archived(&id, true)
-                .map_err(|error| error.to_string())?;
-            println!("Archived session {id}.");
-        }
-        SessionCommands::Unarchive { id } => {
-            store
-                .set_archived(&id, false)
-                .map_err(|error| error.to_string())?;
-            println!("Unarchived session {id}.");
-        }
-        SessionCommands::Delete { id } => {
-            store.trash(&id).map_err(|error| error.to_string())?;
-            println!("Moved session {id} to trash. It can be restored.");
-        }
-        SessionCommands::Restore { id } => {
-            store.restore(&id).map_err(|error| error.to_string())?;
-            println!("Restored session {id}.");
-        }
+                title_or_untitled(&session.title)
+            ),
+            Err(error) => return Err(error.to_string()),
+        },
+        SessionCommands::Fork { id } => match store.fork(&id) {
+            Ok(session) => println!("Forked session {id} as {}.", paint.cyan(&session.id)),
+            Err(error) => return Err(error.to_string()),
+        },
+        SessionCommands::Archive { id } => match store.set_archived(&id, true) {
+            Ok(_) => println!("Archived session {id}."),
+            Err(error) => return Err(error.to_string()),
+        },
+        SessionCommands::Unarchive { id } => match store.set_archived(&id, false) {
+            Ok(_) => println!("Unarchived session {id}."),
+            Err(error) => return Err(error.to_string()),
+        },
+        SessionCommands::Delete { id } => match store.trash(&id) {
+            Ok(_) => println!("Moved session {id} to trash. It can be restored."),
+            Err(error) => return Err(error.to_string()),
+        },
+        SessionCommands::Restore { id } => match store.restore(&id) {
+            Ok(_) => println!("Restored session {id}."),
+            Err(error) => return Err(error.to_string()),
+        },
         SessionCommands::Trash { all, json } => {
             let sessions = store.list_trash((!all).then_some(cwd));
             if json {
                 let summaries = sessions.iter().map(session_json).collect::<Vec<_>>();
-                println!(
-                    "{}",
-                    serde_json::to_string(&summaries).map_err(|error| error.to_string())?
-                );
+                match serde_json::to_string(&summaries) {
+                    Ok(text) => println!("{text}"),
+                    Err(error) => return Err(error.to_string()),
+                }
             } else if sessions.is_empty() {
                 println!(
                     "Session trash is empty{}.",
@@ -850,11 +1213,11 @@ fn handle_session_command(
                 for session in sessions {
                     println!(
                         "{}  {}  {}",
-                        session.id,
-                        session.title.as_deref().unwrap_or("Untitled session"),
-                        session.updated_at
+                        paint.cyan(&session.id),
+                        title_or_untitled(&session.title),
+                        paint.dim(&session.updated_at.to_string())
                     );
-                    println!("  {}", session.cwd);
+                    println!("  {}", paint.dim(&session.cwd));
                 }
             }
         }
@@ -862,8 +1225,10 @@ fn handle_session_command(
             if !yes {
                 return Err("Emptying session trash is permanent. Pass --yes to continue.".into());
             }
-            let removed = store.empty_trash().map_err(|error| error.to_string())?;
-            println!("Permanently removed {removed} session(s) from trash.");
+            match store.empty_trash() {
+                Ok(removed) => println!("Permanently removed {removed} session(s) from trash."),
+                Err(error) => return Err(error.to_string()),
+            }
         }
         SessionCommands::Doctor { all } => {
             let entries = store.scan((!all).then_some(cwd));
@@ -874,12 +1239,15 @@ fn handle_session_command(
                     SessionScanEntry::Session(_) => healthy += 1,
                     SessionScanEntry::Unsupported { id, version } => {
                         failed += 1;
-                        println!("Unsupported: {id} uses schema version {version}.");
+                        println!(
+                            "{} {id} uses schema version {version}.",
+                            paint.yellow("Unsupported:")
+                        );
                     }
                     SessionScanEntry::Quarantined { id, reason, path } => {
                         failed += 1;
-                        println!("Quarantined: {id}: {reason}");
-                        println!("  {path}");
+                        println!("{} {id}: {reason}", paint.red("Quarantined:"));
+                        println!("  {}", paint.dim(&path));
                     }
                 }
             }
@@ -907,15 +1275,19 @@ fn session_json(session: &LocalSession) -> serde_json::Value {
 }
 
 fn fs_canonical_string(path: &Path) -> Result<String, String> {
-    std::fs::canonicalize(path)
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|error| error.to_string())
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(path.to_string_lossy().into_owned()),
+        Err(error) => Err(error.to_string()),
+    }
 }
-fn home() -> PathBuf {
-    env::var_os("HOME")
-        .map(Into::into)
-        .unwrap_or_else(|| PathBuf::from("."))
+
+fn title_or_untitled(title: &Option<String>) -> &str {
+    match title {
+        Some(title) => title,
+        None => "Untitled session",
+    }
 }
+
 fn state_name(state: &SessionState) -> &'static str {
     match state {
         SessionState::Active => "active",
@@ -926,8 +1298,26 @@ fn state_name(state: &SessionState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts_update, Cli, Commands, PermissionCommands, SessionCommands};
+    use super::{accepts_update, pad, Cli, Commands, Paint, PermissionCommands, SessionCommands};
     use clap::{CommandFactory, Parser};
+
+    fn parse(arguments: &[&str]) -> Cli {
+        match Cli::try_parse_from(arguments) {
+            Ok(cli) => cli,
+            Err(error) => panic!("parse {arguments:?}: {error}"),
+        }
+    }
+
+    #[test]
+    fn max_credits_requires_a_positive_finite_number() {
+        for value in ["0", "-1", "NaN", "inf", "-inf"] {
+            assert!(Cli::try_parse_from(["ronin", "--max-credits", value]).is_err());
+        }
+        assert_eq!(
+            parse(&["ronin", "--max-credits", "0.5"]).max_credits,
+            Some(0.5)
+        );
+    }
 
     #[test]
     fn startup_update_prompt_requires_explicit_confirmation() {
@@ -940,10 +1330,11 @@ mod tests {
 
     #[test]
     fn resume_accepts_an_optional_session_id() {
-        let picker = Cli::try_parse_from(["ronin", "--resume"]).unwrap();
-        assert_eq!(picker.resume.as_deref(), Some(""));
-        let explicit = Cli::try_parse_from(["ronin", "--resume", "session-1"]).unwrap();
-        assert_eq!(explicit.resume.as_deref(), Some("session-1"));
+        assert_eq!(parse(&["ronin", "--resume"]).resume.as_deref(), Some(""));
+        assert_eq!(
+            parse(&["ronin", "--resume", "session-1"]).resume.as_deref(),
+            Some("session-1")
+        );
     }
 
     #[test]
@@ -953,21 +1344,35 @@ mod tests {
 
     #[test]
     fn workflow_management_subcommands_parse() {
-        let session = Cli::try_parse_from(["ronin", "sessions", "fork", "session-1"]).unwrap();
         assert!(matches!(
-            session.command,
+            parse(&["ronin", "sessions", "fork", "session-1"]).command,
             Some(Commands::Sessions {
                 command: Some(SessionCommands::Fork { .. }),
                 ..
             })
         ));
-        let permissions =
-            Cli::try_parse_from(["ronin", "permissions", "reset", "--workspace"]).unwrap();
         assert!(matches!(
-            permissions.command,
+            parse(&["ronin", "permissions", "reset", "--workspace"]).command,
             Some(Commands::Permissions {
                 command: PermissionCommands::Reset { workspace: true }
             })
         ));
+    }
+
+    #[test]
+    fn padding_uses_display_width_and_plain_paint_adds_no_escapes() {
+        assert_eq!(pad("ab", 4), "ab  ");
+        assert_eq!(pad("日本", 6), "日本  ");
+        assert_eq!(pad("toolong", 3), "toolong");
+        let plain = Paint {
+            color: false,
+            tty: false,
+        };
+        assert_eq!(plain.green("ok"), "ok");
+        let colored = Paint {
+            color: true,
+            tty: true,
+        };
+        assert_eq!(colored.bold("ok"), "\x1b[1mok\x1b[0m");
     }
 }

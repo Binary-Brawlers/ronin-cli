@@ -2,8 +2,8 @@ use crate::{
     client::RoninApiClient,
     config::{PermissionMode, RoninConfig},
     context::initial_messages,
-    permissions::PermissionController,
-    storage::{LocalSession, SessionState, SessionStore},
+    permissions::{resolve_permission_mode, PermissionController},
+    storage::{user_home_dir, LocalSession, SessionActivity, SessionState, SessionStore},
 };
 use futures::StreamExt;
 use ronin_agent_core::*;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -42,9 +42,17 @@ pub struct RunWarning {
 pub enum RunEvent {
     Agent(AgentLoopEvent),
     Warning(RunWarning),
-    CompactionStarted { model: String },
-    CompactionCompleted { model: String, cost_micro: u64 },
-    Checkpoint(AgentLoopCheckpoint),
+    CompactionStarted {
+        model: String,
+    },
+    CompactionCompleted {
+        model: String,
+        cost_micro: u64,
+    },
+    Checkpoint {
+        session_id: String,
+        checkpoint: AgentLoopCheckpoint,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -65,38 +73,175 @@ fn publish(tx: &Option<mpsc::UnboundedSender<RunEvent>>, event: RunEvent) {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+const MAX_ACTIVITY_ENTRIES: usize = 500;
+
+/// Tool activity recorded during one turn. Shared by the event callback (which
+/// records it) and the checkpoint callback (which persists it), so `/diff` and
+/// `/undo` keep working when a turn is interrupted or fails mid-way.
+#[derive(Debug, Default)]
+struct TurnRecord {
+    activity: Vec<SessionActivity>,
+    changes: Vec<FileChange>,
+    affected_paths: Vec<String>,
+    /// Every bash command that ran this turn, including ones that failed.
+    commands: Vec<String>,
+    pending_commands: HashMap<String, String>,
+}
+
+impl TurnRecord {
+    fn new(activity: Vec<SessionActivity>) -> Self {
+        Self {
+            activity,
+            ..Self::default()
+        }
+    }
+
+    fn record(&mut self, event: &AgentLoopEvent) {
+        if let AgentLoopEvent::ToolStart(name, arguments, call_id) = event {
+            if name == "bash" {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
+                    if let Some(command) = value.get("command").and_then(|v| v.as_str()) {
+                        self.pending_commands
+                            .insert(call_id.clone(), command.to_owned());
+                    }
+                }
+            }
+        }
+        if let AgentLoopEvent::ToolEnd(_, output, is_error, call_id, _, metadata) = event {
+            if let Some(command) = self.pending_commands.remove(call_id) {
+                // ToolStart precedes bash validation and spawn. Only count errors
+                // with evidence of execution, including redacted output and timeouts.
+                if !is_error
+                    || metadata.exit_code.is_some()
+                    || output.starts_with("Command exit code ")
+                    || output.starts_with("Command output withheld because ")
+                    || output.starts_with("Command timed out.")
+                    || output.starts_with("Failed to capture command output.")
+                {
+                    self.commands.push(command);
+                }
+            }
+            if !is_error {
+                for path in &metadata.affected_paths {
+                    if !self.affected_paths.contains(path) {
+                        self.affected_paths.push(path.clone());
+                    }
+                }
+                for change in &metadata.file_changes {
+                    self.changes.push(change.clone());
+                }
+            }
+        }
+        let entry = match event {
+            AgentLoopEvent::ToolEnd(name, output, is_error, call_id, _, _metadata) => {
+                Some(SessionActivity {
+                    id: call_id.clone(),
+                    kind: "tool".into(),
+                    label: format!(
+                        "{} {}",
+                        if *is_error { "Failed" } else { "Completed" },
+                        name
+                    ),
+                    detail: output.chars().take(24_000).collect(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                })
+            }
+            AgentLoopEvent::Citation(source) => Some(SessionActivity {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "citation".into(),
+                label: source.title.clone(),
+                detail: source.url.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            }),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            self.activity.push(entry);
+            if self.activity.len() > MAX_ACTIVITY_ENTRIES {
+                let excess = self.activity.len() - MAX_ACTIVITY_ENTRIES;
+                self.activity.drain(..excess);
+            }
+        }
+    }
+}
+
+/// Copies an agent-loop checkpoint and the turn's tool record into `session`.
+fn apply_checkpoint(
+    session: &mut LocalSession,
+    checkpoint: &AgentLoopCheckpoint,
+    base_cost: u64,
+    base_rounds: u32,
+    turn: &TurnRecord,
+) {
+    session.messages = checkpoint.messages.clone();
+    session.cost_micro = base_cost + checkpoint.cost_micro;
+    session.rounds = base_rounds + checkpoint.rounds;
+    session.active_generation_id = checkpoint.active_generation_id.clone();
+    session.last_usage = checkpoint.last_usage.clone();
+    session.context_percent = checkpoint.context_percent;
+    session.stop_reason = checkpoint.stop_reason.clone();
+    session.activity = turn.activity.clone();
+    session.last_turn_changes = turn.changes.clone();
+    session.last_turn_affected_paths = turn.affected_paths.clone();
+    session.last_turn_commands = turn.commands.clone();
+    session.state = if session.stop_reason.is_some() {
+        SessionState::Completed
+    } else {
+        SessionState::Interrupted
+    };
+}
+
 pub async fn run_prompt(
     client: RoninApiClient,
     config: &RoninConfig,
     store: Arc<SessionStore>,
     request: RunRequest<'_>,
 ) -> Result<RunOutcome, String> {
-    let models = client.models().await.map_err(|error| error.to_string())?;
-    let selected = models
+    let models = match client.models().await {
+        Ok(models) => models,
+        Err(error) => return Err(error.to_string()),
+    };
+    let selected = match models
         .iter()
         .find(|model| model.model_id == request.model && model.supports_tools)
-        .ok_or_else(|| {
-            format!(
+    {
+        Some(model) => model,
+        None => {
+            return Err(format!(
                 "Model {} is unavailable or does not support tools.",
                 request.model
-            )
-        })?;
-    let mode = if request.dangerous {
-        PermissionMode::Yolo
-    } else {
-        config.permission_mode
+            ))
+        }
     };
-    client.configure_harness(request.cwd, mode);
-    let mut tools = create_read_only_tools(request.cwd)?;
-    tools.push(create_ask_user_tool(
-        request
-            .questioner
-            .clone()
-            .unwrap_or_else(|| Arc::new(UnavailableQuestioner)),
-    ));
+    let mode = resolve_permission_mode(config.permission_mode, request.dangerous);
+    // Scope the harness workspace and policy to this run instead of mutating
+    // the registry shared with concurrent runs.
+    let client = client.with_harness_context(request.cwd, mode);
+    let mut tools = match create_read_only_tools(request.cwd) {
+        Ok(tools) => tools,
+        Err(error) => return Err(error),
+    };
+    let questioner: Arc<dyn UserQuestioner> = match request.questioner.clone() {
+        Some(questioner) => questioner,
+        None => Arc::new(UnavailableQuestioner),
+    };
+    tools.push(create_ask_user_tool(questioner));
     if mode != PermissionMode::Plan {
-        tools.extend(create_mutation_tools(request.cwd)?);
-        tools.push(create_bash_tool(request.cwd)?);
+        match create_mutation_tools(request.cwd) {
+            Ok(mutation_tools) => tools.extend(mutation_tools),
+            Err(error) => return Err(error),
+        }
+        match create_bash_tool(request.cwd) {
+            Ok(bash) => tools.push(bash),
+            Err(error) => return Err(error),
+        }
     }
 
     let mut warnings = Vec::new();
@@ -115,13 +260,14 @@ pub async fn run_prompt(
     }
     let mut session = match request.session {
         Some(value) => value,
-        None => store
-            .create(
-                request.cwd,
-                &selected.model_id,
-                std::mem::take(&mut messages),
-            )
-            .map_err(|error| error.to_string())?,
+        None => match store.create(
+            request.cwd,
+            &selected.model_id,
+            std::mem::take(&mut messages),
+        ) {
+            Ok(session) => session,
+            Err(error) => return Err(error.to_string()),
+        },
     };
     let external_harness = crate::harness::HarnessRegistry::handles_model(&selected.model_id);
     if external_harness {
@@ -129,9 +275,14 @@ pub async fn run_prompt(
         // generation id is only attachable to the hosted SSE transport.
         session.active_generation_id = None;
     }
+    // The OS lock guarantees no live client holds this lease, so an owner
+    // sidecar left by a crashed process is reclaimed instead of locking the
+    // user out of the session forever.
     let _run_lease = if request.source == "cli" {
-        Some(store.acquire_lease(&session.id, "cli", env!("CARGO_PKG_VERSION"), false)
-            .map_err(|_| "This session is owned by another Ronin client. Open it there or start a new session.".to_string())?)
+        match store.acquire_lease(&session.id, "cli", env!("CARGO_PKG_VERSION"), true) {
+            Ok(lease) => Some(lease),
+            Err(_) => return Err("This session is owned by another Ronin client. Open it there or start a new session.".to_string()),
+        }
     } else {
         None
     };
@@ -153,14 +304,18 @@ pub async fn run_prompt(
         && used_tokens.map_or(multiple_turns, |tokens| {
             tokens as f64 / selected.context_window as f64 >= 0.8
         });
-    if !external_harness
-        && (session.context_percent.unwrap_or(0.0) >= 0.8 || switch_needs_compaction)
-    {
-        let internal = config
+    let context_nearly_full = session
+        .context_percent
+        .is_some_and(|percent| percent >= 0.8);
+    if !external_harness && (context_nearly_full || switch_needs_compaction) {
+        let configured_internal = config
             .internal_model
             .as_ref()
-            .and_then(|id| models.iter().find(|model| &model.model_id == id))
-            .unwrap_or(selected);
+            .and_then(|id| models.iter().find(|model| &model.model_id == id));
+        let internal = match configured_internal {
+            Some(model) => model,
+            None => selected,
+        };
         if config.internal_model.as_deref() != Some(&internal.model_id) {
             let warning = RunWarning {
                 code: "internal_model_fallback".into(),
@@ -183,14 +338,18 @@ pub async fn run_prompt(
             .max_credits
             .or(config.max_credits)
             .map(|cap| cap - (session.cost_micro - invocation_start_cost) as f64 / 1_000_000.0);
-        session = compact_session(
+        session = match compact_session(
             &client,
             &store,
             session,
             &internal.model_id,
             remaining_compaction_budget,
         )
-        .await?;
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => return Err(error),
+        };
         publish(
             &request.event_tx,
             RunEvent::CompactionCompleted {
@@ -223,151 +382,59 @@ pub async fn run_prompt(
     }
     let permissions: Arc<dyn PermissionAuthorizer> = match request.authorizer {
         Some(value) => value,
-        None => Arc::new(PermissionController::new(
+        None => match PermissionController::new(
             request.cwd,
-            &home_dir(),
+            &user_home_dir(),
             RoninConfig {
                 permission_mode: mode,
                 ..config.clone()
             },
             request.dangerous,
             false,
-        )?),
+        ) {
+            Ok(controller) => Arc::new(controller),
+            Err(error) => return Err(error),
+        },
     };
     let session_cell = Arc::new(Mutex::new(session.clone()));
-    let activity_cell = Arc::new(Mutex::new(session.activity.clone()));
-    let change_cell = Arc::new(Mutex::new(Vec::<FileChange>::new()));
-    let affected_path_cell = Arc::new(Mutex::new(Vec::<String>::new()));
-    let command_cell = Arc::new(Mutex::new(Vec::<String>::new()));
+    let turn_cell = Arc::new(Mutex::new(TurnRecord::new(session.activity.clone())));
     let checkpoint_cell = session_cell.clone();
-    let checkpoint_activity = activity_cell.clone();
-    let checkpoint_affected_paths = affected_path_cell.clone();
-    let checkpoint_commands = command_cell.clone();
+    let checkpoint_turn = turn_cell.clone();
     let checkpoint_store = store.clone();
     let checkpoint_tx = request.event_tx.clone();
     let base_cost = session.cost_micro;
     let base_rounds = session.rounds;
     let on_checkpoint = Arc::new(move |checkpoint: AgentLoopCheckpoint| {
-        let mut current = checkpoint_cell
-            .lock()
-            .expect("session checkpoint lock poisoned");
-        current.messages = checkpoint.messages.clone();
-        current.cost_micro = base_cost + checkpoint.cost_micro;
-        current.rounds = base_rounds + checkpoint.rounds;
-        current.active_generation_id = checkpoint.active_generation_id.clone();
-        current.last_usage = checkpoint.last_usage.clone();
-        current.context_percent = checkpoint.context_percent;
-        current.stop_reason = checkpoint.stop_reason.clone();
-        current.activity = checkpoint_activity
-            .lock()
-            .expect("session activity lock poisoned")
-            .clone();
-        current.last_turn_affected_paths = checkpoint_affected_paths
-            .lock()
-            .expect("turn affected-path lock poisoned")
-            .clone();
-        current.last_turn_commands = checkpoint_commands
-            .lock()
-            .expect("turn command lock poisoned")
-            .clone();
-        current.state = if current.stop_reason.is_some() {
-            SessionState::Completed
-        } else {
-            SessionState::Interrupted
-        };
+        let mut current = lock(&checkpoint_cell);
+        apply_checkpoint(
+            &mut current,
+            &checkpoint,
+            base_cost,
+            base_rounds,
+            &lock(&checkpoint_turn),
+        );
         if let Ok(saved) = checkpoint_store.save(&current) {
             *current = saved;
+            publish(
+                &checkpoint_tx,
+                RunEvent::Checkpoint {
+                    session_id: current.id.clone(),
+                    checkpoint,
+                },
+            );
         }
-        publish(&checkpoint_tx, RunEvent::Checkpoint(checkpoint));
     });
     let agent_tx = request.event_tx.clone();
-    let event_activity = activity_cell.clone();
-    let event_changes = change_cell.clone();
-    let event_affected_paths = affected_path_cell.clone();
-    let event_commands = command_cell.clone();
-    let pending_commands = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+    let event_turn = turn_cell.clone();
     let on_event = Arc::new(move |event: AgentLoopEvent| {
-        if let AgentLoopEvent::ToolStart(name, arguments, call_id) = &event {
-            if name == "bash" {
-                if let Some(command) = serde_json::from_str::<serde_json::Value>(arguments)
-                    .ok()
-                    .and_then(|value| value.get("command")?.as_str().map(str::to_owned))
-                {
-                    pending_commands
-                        .lock()
-                        .expect("pending command lock poisoned")
-                        .insert(call_id.clone(), command);
-                }
-            }
-        }
-        if let AgentLoopEvent::ToolEnd(_, _, is_error, call_id, _, metadata) = &event {
-            let command = pending_commands
-                .lock()
-                .expect("pending command lock poisoned")
-                .remove(call_id);
-            if !is_error {
-                if let Some(command) = command {
-                    event_commands
-                        .lock()
-                        .expect("turn command lock poisoned")
-                        .push(command);
-                }
-                let mut affected = event_affected_paths
-                    .lock()
-                    .expect("turn affected-path lock poisoned");
-                for path in &metadata.affected_paths {
-                    if !affected.contains(path) {
-                        affected.push(path.clone());
-                    }
-                }
-                drop(affected);
-                let mut changes = event_changes.lock().expect("turn change lock poisoned");
-                for change in &metadata.file_changes {
-                    if let Some(existing) = changes.iter_mut().find(|item| item.path == change.path)
-                    {
-                        existing.after = change.after.clone();
-                    } else {
-                        changes.push(change.clone());
-                    }
-                }
-            }
-        }
-        let entry = match &event {
-            AgentLoopEvent::ToolEnd(name, output, is_error, call_id, _, _metadata) => {
-                Some(crate::storage::SessionActivity {
-                    id: call_id.clone(),
-                    kind: "tool".into(),
-                    label: format!(
-                        "{} {}",
-                        if *is_error { "Failed" } else { "Completed" },
-                        name
-                    ),
-                    detail: output.chars().take(24_000).collect(),
-                    created_at: chrono::Utc::now().to_rfc3339(),
-                })
-            }
-            AgentLoopEvent::Citation(source) => Some(crate::storage::SessionActivity {
-                id: uuid::Uuid::new_v4().to_string(),
-                kind: "citation".into(),
-                label: source.title.clone(),
-                detail: source.url.clone(),
-                created_at: chrono::Utc::now().to_rfc3339(),
-            }),
-            _ => None,
-        };
-        if let Some(entry) = entry {
-            let mut activity = event_activity
-                .lock()
-                .expect("session activity lock poisoned");
-            activity.push(entry);
-            if activity.len() > 500 {
-                let excess = activity.len() - 500;
-                activity.drain(..excess);
-            }
-        }
+        lock(&event_turn).record(&event);
         publish(&agent_tx, RunEvent::Agent(event));
     });
-    let result = run_agent_loop(AgentLoopOptions {
+    let cancel = match request.cancel {
+        Some(cancel) => cancel,
+        None => CancellationToken::new(),
+    };
+    let loop_result = run_agent_loop(AgentLoopOptions {
         client: Arc::new(client.clone()),
         model: selected.model_id.clone(),
         messages: invocation_messages,
@@ -386,18 +453,18 @@ pub async fn run_prompt(
         cache_control: true,
         web_search: request.web_search,
         authorizer: Some(permissions),
-        cancel: request.cancel.unwrap_or_default(),
+        cancel,
         resume_generation_id: session.active_generation_id.clone(),
         on_event: Some(on_event),
         on_checkpoint: Some(on_checkpoint),
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await;
+    let result = match loop_result {
+        Ok(result) => result,
+        Err(error) => return Err(error.to_string()),
+    };
 
-    session = session_cell
-        .lock()
-        .expect("session result lock poisoned")
-        .clone();
+    session = lock(&session_cell).clone();
     session.model = selected.model_id.clone();
     if session.model_history.last() != Some(&session.model) {
         session.model_history.push(session.model.clone());
@@ -407,22 +474,21 @@ pub async fn run_prompt(
     session.stop_reason = Some(result.stop_reason.clone());
     session.state = SessionState::Completed;
     session.pending_turn_base = None;
-    let file_changes = change_cell
-        .lock()
-        .expect("turn change lock poisoned")
-        .clone();
-    let affected_paths = affected_path_cell
-        .lock()
-        .expect("turn affected-path lock poisoned")
-        .clone();
-    let commands = command_cell
-        .lock()
-        .expect("turn command lock poisoned")
-        .clone();
+    let (file_changes, affected_paths, commands) = {
+        let turn = lock(&turn_cell);
+        (
+            turn.changes.clone(),
+            turn.affected_paths.clone(),
+            turn.commands.clone(),
+        )
+    };
     session.last_turn_changes = file_changes.clone();
     session.last_turn_affected_paths = affected_paths.clone();
     session.last_turn_commands = commands.clone();
-    session = store.save(&session).map_err(|error| error.to_string())?;
+    session = match store.save(&session) {
+        Ok(session) => session,
+        Err(error) => return Err(error.to_string()),
+    };
     if !external_harness {
         let sync_result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -457,6 +523,11 @@ pub async fn run_prompt(
     })
 }
 
+/// Keeps project instructions while discarding summaries of earlier turns.
+pub(crate) fn is_project_instruction(message: &AgentMessage) -> bool {
+    matches!(message, AgentMessage::System { content } if !content.starts_with("[RONIN_COMPACTED_CONTEXT]"))
+}
+
 pub async fn compact_session(
     client: &RoninApiClient,
     store: &SessionStore,
@@ -473,7 +544,7 @@ pub async fn compact_session(
         "Return only the durable continuation summary now.",
     ));
     let cancel = CancellationToken::new();
-    let stream = client
+    let stream = match client
         .create_completion(
             AgentCompletionRequest {
                 model: model.into(),
@@ -490,20 +561,30 @@ pub async fn compact_session(
             &cancel,
         )
         .await
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(stream) => stream,
+        Err(error) => return Err(error.to_string()),
+    };
     let mut events = stream.events;
     let mut summary = String::new();
     let mut cost = 0;
     let mut complete = false;
     while let Some(event) = events.next().await {
-        match event.map_err(|error| error.to_string())? {
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => return Err(error.to_string()),
+        };
+        match event {
             GenerationStreamEvent::Delta { text } => summary.push_str(&text),
             GenerationStreamEvent::Done {
                 cost_micro,
                 finish_reason,
                 ..
             } => {
-                cost = cost_micro.unwrap_or(0);
+                cost = match cost_micro {
+                    Some(cost) => cost,
+                    None => 0,
+                };
                 complete = finish_reason == FinishReason::Complete;
             }
             GenerationStreamEvent::Error { message, .. } => return Err(message),
@@ -517,7 +598,12 @@ pub async fn compact_session(
         .messages
         .iter()
         .rposition(|message| matches!(message, AgentMessage::User { .. }));
-    let mut compacted = session.messages.iter().filter(|message| matches!(message, AgentMessage::System { content } if !content.starts_with("[RONIN_COMPACTED_CONTEXT]"))).cloned().collect::<Vec<_>>();
+    let mut compacted = session
+        .messages
+        .iter()
+        .filter(|message| is_project_instruction(message))
+        .cloned()
+        .collect::<Vec<_>>();
     compacted.push(AgentMessage::system(format!(
         "[RONIN_COMPACTED_CONTEXT]\n{}",
         summary.trim()
@@ -534,17 +620,240 @@ pub async fn compact_session(
     store.save(&session).map_err(|error| error.to_string())
 }
 
+/// Derives a provider session id for an internal scope (e.g. compaction),
+/// kept within 256 bytes and cut on a UTF-8 character boundary.
 fn scoped_session_id(base: &str, scope: &str) -> String {
     let suffix = format!(":{scope}");
-    format!(
-        "{}{}",
-        &base[..base.len().min(256usize.saturating_sub(suffix.len()))],
-        suffix
-    )
+    let mut end = base.len().min(256usize.saturating_sub(suffix.len()));
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &base[..end], suffix)
 }
 
-fn home_dir() -> std::path::PathBuf {
-    directories::UserDirs::new()
-        .map(|dirs| dirs.home_dir().to_path_buf())
-        .unwrap_or_else(|| ".".into())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bash_start(call_id: &str, command: &str) -> AgentLoopEvent {
+        AgentLoopEvent::ToolStart(
+            "bash".into(),
+            serde_json::json!({ "command": command }).to_string(),
+            call_id.into(),
+        )
+    }
+
+    fn tool_end(
+        name: &str,
+        call_id: &str,
+        is_error: bool,
+        metadata: ToolResultMetadata,
+    ) -> AgentLoopEvent {
+        AgentLoopEvent::ToolEnd(
+            name.into(),
+            "output".into(),
+            is_error,
+            call_id.into(),
+            5,
+            metadata,
+        )
+    }
+
+    fn change(path: &str, before: Option<&str>, after: &str) -> FileChange {
+        FileChange {
+            path: path.into(),
+            before: before.map(str::to_string),
+            after: after.into(),
+        }
+    }
+
+    #[test]
+    fn config_alone_cannot_enable_harness_bypass() {
+        assert_eq!(
+            resolve_permission_mode(PermissionMode::Yolo, false),
+            PermissionMode::Default
+        );
+        assert_eq!(
+            resolve_permission_mode(PermissionMode::Default, true),
+            PermissionMode::Yolo
+        );
+    }
+
+    #[test]
+    fn rejected_bash_commands_are_excluded() {
+        let mut turn = TurnRecord::default();
+        for output in [
+            "Permission denied for this tool call. Ask before retrying, or take another approach.",
+            "Tool call aborted.",
+            "Command aborted.",
+            "Refusing to run a command containing a detected token.",
+            "timeout_seconds must be from 1 to 120.",
+            "Invalid working directory: Path escapes the workspace.",
+            "Failed to start command: permission denied",
+        ] {
+            turn.record(&bash_start("1", "echo rejected"));
+            turn.record(&AgentLoopEvent::ToolEnd(
+                "bash".into(),
+                output.into(),
+                true,
+                "1".into(),
+                0,
+                ToolResultMetadata::default(),
+            ));
+        }
+        assert!(turn.commands.is_empty());
+        assert!(turn.pending_commands.is_empty());
+    }
+
+    #[test]
+    fn failed_bash_commands_are_recorded_but_their_changes_are_not() {
+        let mut turn = TurnRecord::default();
+        turn.record(&bash_start("1", "cargo test"));
+        turn.record(&tool_end(
+            "bash",
+            "1",
+            true,
+            ToolResultMetadata {
+                exit_code: Some(1),
+                affected_paths: vec!["ignored.txt".into()],
+                ..ToolResultMetadata::default()
+            },
+        ));
+        turn.record(&bash_start("2", "echo ok"));
+        turn.record(&tool_end("bash", "2", false, ToolResultMetadata::default()));
+        assert_eq!(turn.commands, ["cargo test", "echo ok"]);
+        assert!(turn.affected_paths.is_empty());
+        assert!(turn.pending_commands.is_empty());
+        assert_eq!(
+            turn.activity
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Failed bash", "Completed bash"]
+        );
+    }
+
+    #[test]
+    fn undo_rejects_a_gap_in_the_recorded_edit_chain() {
+        let mut turn = TurnRecord::default();
+        for (call_id, after) in [("1", "v2"), ("2", "v3")] {
+            turn.record(&tool_end(
+                "edit_file",
+                call_id,
+                false,
+                ToolResultMetadata {
+                    affected_paths: vec!["a.txt".into()],
+                    file_changes: vec![change(
+                        "a.txt",
+                        Some(if call_id == "1" { "v1" } else { "external" }),
+                        after,
+                    )],
+                    ..ToolResultMetadata::default()
+                },
+            ));
+        }
+        assert_eq!(
+            turn.changes,
+            [
+                change("a.txt", Some("v1"), "v2"),
+                change("a.txt", Some("external"), "v3")
+            ]
+        );
+        let cwd = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        };
+        let path = cwd.path().join("a.txt");
+        assert!(std::fs::write(&path, "v3").is_ok());
+        assert!(undo_file_changes(cwd.path(), &turn.changes).is_err());
+        assert!(matches!(std::fs::read_to_string(path), Ok(text) if text == "v3"));
+        assert_eq!(turn.affected_paths, ["a.txt"]);
+    }
+
+    #[test]
+    fn activity_keeps_the_newest_entries() {
+        let mut turn = TurnRecord::new(
+            (0..MAX_ACTIVITY_ENTRIES)
+                .map(|index| SessionActivity {
+                    id: format!("old-{index}"),
+                    ..SessionActivity::default()
+                })
+                .collect(),
+        );
+        turn.record(&tool_end(
+            "read_file",
+            "newest",
+            false,
+            ToolResultMetadata::default(),
+        ));
+        assert_eq!(turn.activity.len(), MAX_ACTIVITY_ENTRIES);
+        assert_eq!(
+            turn.activity.first().map(|entry| entry.id.as_str()),
+            Some("old-1")
+        );
+        assert_eq!(
+            turn.activity.last().map(|entry| entry.id.as_str()),
+            Some("newest")
+        );
+    }
+
+    #[test]
+    fn interrupted_checkpoint_persists_turn_changes_for_diff_and_undo() {
+        let home = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        };
+        let store = SessionStore::new(home.path());
+        let mut session = match store.create(home.path(), "openai/test", vec![]) {
+            Ok(session) => session,
+            Err(error) => panic!("create: {error}"),
+        };
+        let mut turn = TurnRecord::default();
+        turn.record(&bash_start("1", "touch a.txt"));
+        turn.record(&tool_end(
+            "bash",
+            "1",
+            false,
+            ToolResultMetadata {
+                file_changes: vec![change("a.txt", None, "new")],
+                ..ToolResultMetadata::default()
+            },
+        ));
+        let checkpoint = AgentLoopCheckpoint {
+            phase: "tool",
+            messages: vec![AgentMessage::user("make a file")],
+            rounds: 1,
+            cost_micro: 10,
+            active_generation_id: None,
+            last_usage: None,
+            context_percent: None,
+            stop_reason: None,
+        };
+        apply_checkpoint(&mut session, &checkpoint, 5, 2, &turn);
+        assert!(matches!(session.state, SessionState::Interrupted));
+        assert_eq!(session.cost_micro, 15);
+        assert_eq!(session.rounds, 3);
+        if let Err(error) = store.save(&session) {
+            panic!("save: {error}");
+        }
+        let reloaded = match store.load(&session.id) {
+            Ok(session) => session,
+            Err(error) => panic!("load: {error}"),
+        };
+        assert_eq!(reloaded.last_turn_changes, [change("a.txt", None, "new")]);
+        assert_eq!(reloaded.last_turn_commands, ["touch a.txt"]);
+    }
+
+    #[test]
+    fn scoped_session_id_truncates_on_a_char_boundary() {
+        let base = "é".repeat(200); // 400 bytes of two-byte characters
+        let scoped = scoped_session_id(&base, "compact");
+        assert!(scoped.len() <= 256);
+        assert!(scoped.ends_with(":compact"));
+        assert!(scoped
+            .trim_end_matches(":compact")
+            .chars()
+            .all(|c| c == 'é'));
+        assert_eq!(scoped_session_id("short", "compact"), "short:compact");
+    }
 }

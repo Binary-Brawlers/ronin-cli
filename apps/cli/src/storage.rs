@@ -7,7 +7,7 @@ use ronin_agent_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs,
+    env, fs,
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -28,89 +28,215 @@ pub struct Credentials {
     pub expires_at: Option<i64>,
 }
 
+/// The current user's home directory, resolved the same way on every platform:
+/// the OS profile directory, then `$HOME`, then `%USERPROFILE%`, then `.`.
+pub fn user_home_dir() -> PathBuf {
+    if let Some(dirs) = directories::UserDirs::new() {
+        return dirs.home_dir().to_path_buf();
+    }
+    for variable in ["HOME", "USERPROFILE"] {
+        if let Some(value) = env::var_os(variable) {
+            if !value.is_empty() {
+                return PathBuf::from(value);
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
 pub fn ronin_dir(home: &Path) -> PathBuf {
     home.join(".ronin")
 }
 pub fn credentials_path(home: &Path) -> PathBuf {
     ronin_dir(home).join("credentials")
 }
-pub fn load_credentials(home: &Path) -> Credentials {
-    fs::read_to_string(credentials_path(home))
-        .ok()
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default()
+fn credentials_path_for(home: &Path, api_url: &str) -> PathBuf {
+    ronin_dir(home).join(format!("credentials-{}.json", url_key(api_url)))
 }
 
-/// Load OAuth credentials from the OS credential vault, migrating the legacy
-/// mode-0600 file on first successful access. Development identities remain
-/// file-backed because they are intentionally scoped to local API work.
+fn url_key(api_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(api_url.trim_end_matches('/').as_bytes());
+    hex(&digest[..12])
+}
+
+pub fn load_credentials(home: &Path) -> Credentials {
+    load_credentials_at(&credentials_path(home))
+}
+
+/// Unscoped legacy files can only be used with the original hosted API.
+fn uses_legacy_credentials(api_url: &str) -> bool {
+    api_url.trim_end_matches('/') == crate::config::RoninConfig::default().api_url
+}
+
+/// Load credentials for `api_url` under `home`.
+///
+/// A file-backed development identity (`--dev-user`) always wins, so a stale
+/// OAuth entry in the OS vault can never shadow it. Otherwise OAuth tokens come
+/// from the OS credential vault, scoped to this `(home, api_url)` pair; the
+/// legacy URL-keyed vault entry is migrated on first successful access. Only
+/// the default API falls back to the old file when no scoped credentials exist.
 pub fn load_credentials_for(home: &Path, api_url: &str) -> Credentials {
-    if let Some(value) = keychain_read(api_url) {
+    let file_path = credentials_path_for(home, api_url);
+    let file = load_credentials_at(&file_path);
+    if file.dev_user_id.is_some() {
+        return file;
+    }
+    let account = keychain_account(home, api_url);
+    if let Some(value) = keychain_read(&account) {
         return value;
     }
-    let legacy = load_credentials(home);
-    if legacy.access_token.is_some() && keychain_write(api_url, &legacy) {
-        let _ = fs::remove_file(credentials_path(home));
+    if is_user_home(home) {
+        let legacy_account = legacy_keychain_account(api_url);
+        if let Some(value) = keychain_read(&legacy_account) {
+            if keychain_write(&account, &value) {
+                keychain_delete(&legacy_account);
+            }
+            return value;
+        }
     }
-    legacy
+    if uses_legacy_credentials(api_url) && matches!(file_path.try_exists(), Ok(false)) {
+        return load_credentials(home);
+    }
+    file
 }
 pub fn save_credentials(home: &Path, value: &Credentials) -> Result<(), std::io::Error> {
-    secure_dir(&ronin_dir(home))?;
-    atomic_json(&credentials_path(home), value)
+    save_credentials_at(home, &credentials_path(home), value)
 }
 
+fn load_credentials_at(path: &Path) -> Credentials {
+    match fs::read_to_string(path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(credentials) => credentials,
+            Err(_) => Credentials::default(),
+        },
+        Err(_) => Credentials::default(),
+    }
+}
+
+fn save_credentials_at(
+    home: &Path,
+    path: &Path,
+    value: &Credentials,
+) -> Result<(), std::io::Error> {
+    match secure_dir(&ronin_dir(home)) {
+        Ok(()) => atomic_json(path, value),
+        Err(error) => Err(error),
+    }
+}
+
+/// Save credentials for `api_url` under `home`. OAuth tokens go to the OS
+/// vault when available; development identities stay file-backed and remove
+/// any vault entry that could otherwise be mistaken for the active login.
 pub fn save_credentials_for(
     home: &Path,
     api_url: &str,
     value: &Credentials,
 ) -> Result<(), std::io::Error> {
-    if value.dev_user_id.is_none() && keychain_write(api_url, value) {
-        let _ = fs::remove_file(credentials_path(home));
-        return Ok(());
+    let path = credentials_path_for(home, api_url);
+    if value.dev_user_id.is_none() && keychain_write(&keychain_account(home, api_url), value) {
+        let _ = fs::remove_file(path);
+    } else {
+        if let Err(error) = save_credentials_at(home, &path, value) {
+            return Err(error);
+        }
+        if value.dev_user_id.is_some() {
+            delete_keychain_entries(home, api_url);
+        }
     }
-    save_credentials(home, value)
+    if uses_legacy_credentials(api_url) {
+        clear_credentials(home);
+    }
+    Ok(())
 }
 pub fn clear_credentials(home: &Path) {
     let _ = fs::remove_file(credentials_path(home));
 }
 
 pub fn clear_credentials_for(home: &Path, api_url: &str) {
-    keychain_delete(api_url);
-    clear_credentials(home);
+    delete_keychain_entries(home, api_url);
+    let _ = fs::remove_file(credentials_path_for(home, api_url));
+    if uses_legacy_credentials(api_url) {
+        clear_credentials(home);
+    }
 }
 
 const KEYCHAIN_SERVICE: &str = "africa.ronin.cli";
+/// Unit tests must never read or write the developer's real OS vault.
+const KEYCHAIN_ENABLED: bool = !cfg!(test);
 
-fn keychain_account(api_url: &str) -> String {
+fn delete_keychain_entries(home: &Path, api_url: &str) {
+    keychain_delete(&keychain_account(home, api_url));
+    if is_user_home(home) {
+        keychain_delete(&legacy_keychain_account(api_url));
+    }
+}
+
+fn normalized_home(home: &Path) -> PathBuf {
+    match fs::canonicalize(home) {
+        Ok(path) => path,
+        Err(_) => home.to_path_buf(),
+    }
+}
+
+fn is_user_home(home: &Path) -> bool {
+    normalized_home(home) == normalized_home(&user_home_dir())
+}
+
+/// Vault account for one `(home, api_url)` pair, so custom `home` directories
+/// (and tests) never share tokens with the real profile.
+fn keychain_account(home: &Path, api_url: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(api_url.trim_end_matches('/').as_bytes());
+    let scope = format!(
+        "{}\n{}",
+        normalized_home(home).to_string_lossy(),
+        api_url.trim_end_matches('/')
+    );
+    let digest = Sha256::digest(scope.as_bytes());
     format!("api-{}", hex(&digest[..12]))
+}
+
+/// Pre-scoping vault account, keyed by API URL only.
+fn legacy_keychain_account(api_url: &str) -> String {
+    format!("api-{}", url_key(api_url))
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn keychain_read(api_url: &str) -> Option<Credentials> {
-    let account = keychain_account(api_url);
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &account).ok()?;
-    let secret = entry.get_password().ok()?;
+fn keychain_read(account: &str) -> Option<Credentials> {
+    if !KEYCHAIN_ENABLED {
+        return None;
+    }
+    let entry = match keyring::Entry::new(KEYCHAIN_SERVICE, account) {
+        Ok(entry) => entry,
+        Err(_) => return None,
+    };
+    let secret = match entry.get_password() {
+        Ok(secret) => secret,
+        Err(_) => return None,
+    };
     serde_json::from_str(&secret).ok()
 }
 
-fn keychain_write(api_url: &str, value: &Credentials) -> bool {
+fn keychain_write(account: &str, value: &Credentials) -> bool {
+    if !KEYCHAIN_ENABLED {
+        return false;
+    }
     let Ok(secret) = serde_json::to_string(value) else {
         return false;
     };
-    let account = keychain_account(api_url);
-    keyring::Entry::new(KEYCHAIN_SERVICE, &account)
+    keyring::Entry::new(KEYCHAIN_SERVICE, account)
         .and_then(|entry| entry.set_password(&secret))
         .is_ok()
 }
 
-fn keychain_delete(api_url: &str) {
-    let account = keychain_account(api_url);
-    if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, &account) {
+fn keychain_delete(account: &str) {
+    if !KEYCHAIN_ENABLED {
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, account) {
         let _ = entry.delete_credential();
     }
 }
@@ -211,9 +337,28 @@ pub struct SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        // Remove the sidecar while still holding the lock so a new owner's
+        // sidecar can never be deleted by the previous owner.
         let _ = fs::remove_file(&self.sidecar);
+        let _ = FileExt::unlock(&self.file);
     }
+}
+
+fn lease_unavailable() -> SessionError {
+    SessionError::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "session writer lease is unavailable",
+    ))
+}
+
+/// Only regular `*.json` files are session records; this skips in-flight
+/// atomic-write temp files and anything else left in the directory.
+fn is_json_record(entry: &fs::DirEntry) -> bool {
+    let is_file = match entry.file_type() {
+        Ok(file_type) => file_type.is_file(),
+        Err(_) => false,
+    };
+    is_file && entry.path().extension().and_then(|value| value.to_str()) == Some("json")
 }
 
 #[derive(Debug, Clone)]
@@ -295,9 +440,10 @@ impl SessionStore {
         ronin_dir(&self.home).join("sessions")
     }
     fn path(&self, id: &str) -> Result<PathBuf, SessionError> {
-        if !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
             return Err(SessionError::Corrupt(id.into(), "invalid id".into()));
         }
@@ -368,10 +514,22 @@ impl SessionStore {
     pub fn save(&self, value: &LocalSession) -> Result<LocalSession, SessionError> {
         let mut next = value.clone();
         next.version = 3;
-        next.activity.truncate(500);
+        // Keep the newest activity entries; the oldest are dropped first.
+        if next.activity.len() > MAX_ACTIVITY_ENTRIES {
+            let excess = next.activity.len() - MAX_ACTIVITY_ENTRIES;
+            next.activity.drain(..excess);
+        }
         next.updated_at = Utc::now();
-        secure_dir(&self.dir())?;
-        atomic_json(&self.path(&next.id)?, &next)?;
+        let path = match self.path(&next.id) {
+            Ok(path) => path,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = secure_dir(&self.dir()) {
+            return Err(SessionError::Io(error));
+        }
+        if let Err(error) = atomic_json(&path, &next) {
+            return Err(SessionError::Io(error));
+        }
         Ok(next)
     }
     pub fn list_all(&self, cwd: Option<&Path>) -> Vec<LocalSession> {
@@ -379,6 +537,7 @@ impl SessionStore {
             .into_iter()
             .flatten()
             .flatten()
+            .filter(is_json_record)
             .filter_map(|e| {
                 e.path()
                     .file_stem()
@@ -486,12 +645,22 @@ impl SessionStore {
     }
 
     pub fn restore(&self, id: &str) -> Result<LocalSession, SessionError> {
+        // Validate the id before it is used to build any path, so ids such as
+        // "../x" can never escape the trash directory.
+        let destination = match self.path(id) {
+            Ok(path) => path,
+            Err(error) => return Err(error),
+        };
         let source = self.trash_dir().join(format!("{id}.json"));
         if !source.exists() {
             return Err(SessionError::NotFound(id.into()));
         }
-        secure_dir(&self.dir())?;
-        fs::rename(&source, self.path(id)?)?;
+        if let Err(error) = secure_dir(&self.dir()) {
+            return Err(SessionError::Io(error));
+        }
+        if let Err(error) = fs::rename(&source, destination) {
+            return Err(SessionError::Io(error));
+        }
         self.load(id)
     }
 
@@ -514,12 +683,13 @@ impl SessionStore {
     pub fn scan(&self, cwd: Option<&Path>) -> Vec<SessionScanEntry> {
         let mut entries = Vec::new();
         for entry in fs::read_dir(self.dir()).into_iter().flatten().flatten() {
-            let id = entry
-                .path()
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or("unknown")
-                .to_string();
+            if !is_json_record(&entry) {
+                continue;
+            }
+            let id = match entry.path().file_stem().and_then(|value| value.to_str()) {
+                Some(stem) => stem.to_string(),
+                None => "unknown".to_string(),
+            };
             let raw = match fs::read_to_string(entry.path()) {
                 Ok(value) => value,
                 Err(error) => {
@@ -549,7 +719,10 @@ impl SessionStore {
                     continue;
                 }
             };
-            let version = value.get("version").and_then(Value::as_u64).unwrap_or(0);
+            let version = match value.get("version").and_then(Value::as_u64) {
+                Some(version) => version,
+                None => 0,
+            };
             if version > 3 {
                 entries.push(SessionScanEntry::Unsupported { id, version });
                 continue;
@@ -612,6 +785,12 @@ impl SessionStore {
         }
     }
 
+    /// Takes the exclusive writer lease for session `id`.
+    ///
+    /// The OS lock is taken first and the owner sidecar is inspected only while
+    /// it is held, so two clients can never both pass the check. A sidecar left
+    /// by a crashed owner (lock free, sidecar present) is reclaimed only when
+    /// `allow_stale` is true; otherwise it is reported as unavailable.
     pub fn acquire_lease(
         &self,
         id: &str,
@@ -619,23 +798,38 @@ impl SessionStore {
         app_version: &str,
         allow_stale: bool,
     ) -> Result<SessionLease, SessionError> {
-        let status = self.lease_status(id)?;
-        if matches!(status, SessionLeaseStatus::Live(_))
-            || matches!(status, SessionLeaseStatus::Stale(_)) && !allow_stale
-        {
-            return Err(SessionError::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "session writer lease is unavailable",
-            )));
+        let (lock_path, sidecar) = match self.lease_paths(id) {
+            Ok(paths) => paths,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = secure_dir(&self.lease_dir()) {
+            return Err(SessionError::Io(error));
         }
-        let (lock_path, sidecar) = self.lease_paths(id)?;
-        let file = OpenOptions::new()
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock_path)?;
-        file.try_lock_exclusive()?;
+            .open(lock_path)
+        {
+            Ok(file) => file,
+            Err(error) => return Err(SessionError::Io(error)),
+        };
+        match file.try_lock_exclusive() {
+            Ok(()) => {}
+            Err(error) if error.kind() == fs2::lock_contended_error().kind() => {
+                return Err(lease_unavailable())
+            }
+            Err(error) => return Err(SessionError::Io(error)),
+        }
+        let has_stale_owner = match fs::read_to_string(&sidecar) {
+            Ok(raw) => serde_json::from_str::<SessionLeaseOwner>(&raw).is_ok(),
+            Err(_) => false,
+        };
+        if has_stale_owner && !allow_stale {
+            let _ = FileExt::unlock(&file);
+            return Err(lease_unavailable());
+        }
         let owner = SessionLeaseOwner {
             version: 1,
             session_id: id.into(),
@@ -644,10 +838,15 @@ impl SessionStore {
             app_version: app_version.into(),
             acquired_at: Utc::now(),
         };
-        atomic_json(&sidecar, &owner)?;
+        if let Err(error) = atomic_json(&sidecar, &owner) {
+            let _ = FileExt::unlock(&file);
+            return Err(SessionError::Io(error));
+        }
         Ok(SessionLease { file, sidecar })
     }
 }
+
+const MAX_ACTIVITY_ENTRIES: usize = 500;
 
 fn secure_dir(path: &Path) -> Result<(), std::io::Error> {
     fs::create_dir_all(path)?;
@@ -767,5 +966,270 @@ mod tests {
         ));
         assert!(scan.iter().any(|entry| matches!(entry, SessionScanEntry::Unsupported { id, version: 99 } if id == "future")));
         assert!(store.dir().join("future.json").exists());
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        }
+    }
+
+    fn create_session(store: &SessionStore, cwd: &Path) -> LocalSession {
+        match store.create(cwd, "openai/test", vec![]) {
+            Ok(session) => session,
+            Err(error) => panic!("create session: {error}"),
+        }
+    }
+
+    #[test]
+    fn empty_and_traversal_ids_are_rejected() {
+        let home = temp_dir();
+        let store = SessionStore::new(home.path());
+        assert!(matches!(store.path(""), Err(SessionError::Corrupt(..))));
+        assert!(matches!(store.load(""), Err(SessionError::Corrupt(..))));
+        assert!(matches!(
+            store.restore("../escape"),
+            Err(SessionError::Corrupt(..))
+        ));
+        assert!(matches!(store.restore(""), Err(SessionError::Corrupt(..))));
+        // A file planted outside the trash must not be reachable via restore.
+        assert!(secure_dir(&ronin_dir(home.path())).is_ok());
+        assert!(fs::write(ronin_dir(home.path()).join("escape.json"), "{}").is_ok());
+        assert!(store.restore("../escape").is_err());
+        assert!(ronin_dir(home.path()).join("escape.json").exists());
+    }
+
+    #[test]
+    fn save_keeps_the_newest_activity_entries() {
+        let home = temp_dir();
+        let store = SessionStore::new(home.path());
+        let mut session = create_session(&store, home.path());
+        session.activity = (0..MAX_ACTIVITY_ENTRIES + 25)
+            .map(|index| SessionActivity {
+                id: index.to_string(),
+                kind: "tool".into(),
+                ..SessionActivity::default()
+            })
+            .collect();
+        let saved = match store.save(&session) {
+            Ok(saved) => saved,
+            Err(error) => panic!("save: {error}"),
+        };
+        assert_eq!(saved.activity.len(), MAX_ACTIVITY_ENTRIES);
+        assert_eq!(
+            saved.activity.first().map(|entry| entry.id.as_str()),
+            Some("25")
+        );
+        let newest = (MAX_ACTIVITY_ENTRIES + 24).to_string();
+        assert_eq!(
+            saved.activity.last().map(|entry| entry.id.as_str()),
+            Some(newest.as_str())
+        );
+    }
+
+    #[test]
+    fn listing_and_scanning_ignore_temp_and_non_json_files() {
+        let home = temp_dir();
+        let store = SessionStore::new(home.path());
+        let session = create_session(&store, home.path());
+        // Simulate an in-flight atomic write and unrelated files.
+        assert!(fs::write(store.dir().join(".tmpAbC123"), "{\"partial\":").is_ok());
+        assert!(fs::write(store.dir().join("notes.txt"), "hello").is_ok());
+        assert!(fs::create_dir_all(store.dir().join("nested.json")).is_ok());
+        let listed = store.list_all(None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed.first().map(|value| value.id.as_str()),
+            Some(session.id.as_str())
+        );
+        let scan = store.scan(None);
+        assert_eq!(scan.len(), 1);
+        assert!(matches!(scan.first(), Some(SessionScanEntry::Session(_))));
+        // The temp file was not quarantined (moved) by the scan.
+        assert!(store.dir().join(".tmpAbC123").exists());
+        assert!(!store.quarantine_dir().exists());
+    }
+
+    #[test]
+    fn live_lease_blocks_and_stale_lease_is_reclaimable() {
+        let home = temp_dir();
+        let store = SessionStore::new(home.path());
+        let session = create_session(&store, home.path());
+        let lease = match store.acquire_lease(&session.id, "cli", "test", true) {
+            Ok(lease) => lease,
+            Err(error) => panic!("acquire: {error}"),
+        };
+        // A live owner is never displaced, even when stale reclaim is allowed.
+        assert!(store
+            .acquire_lease(&session.id, "cli", "test", true)
+            .is_err());
+        drop(lease);
+        let (_, sidecar) = match store.lease_paths(&session.id) {
+            Ok(paths) => paths,
+            Err(error) => panic!("lease paths: {error}"),
+        };
+        assert!(!sidecar.exists());
+        // Leftover sidecar from a crashed process.
+        let crashed = SessionLeaseOwner {
+            version: 1,
+            session_id: session.id.clone(),
+            surface: "cli".into(),
+            pid: 999_999,
+            app_version: "old".into(),
+            acquired_at: Utc::now(),
+        };
+        assert!(atomic_json(&sidecar, &crashed).is_ok());
+        assert!(store
+            .acquire_lease(&session.id, "cli", "test", false)
+            .is_err());
+        let reclaimed = match store.acquire_lease(&session.id, "cli", "test", true) {
+            Ok(lease) => lease,
+            Err(error) => panic!("reclaim: {error}"),
+        };
+        match fs::read_to_string(&sidecar) {
+            Ok(raw) => assert!(raw.contains(&std::process::id().to_string())),
+            Err(error) => panic!("sidecar: {error}"),
+        }
+        drop(reclaimed);
+        assert!(matches!(
+            store.lease_status(&session.id),
+            Ok(SessionLeaseStatus::Available)
+        ));
+    }
+
+    #[test]
+    fn dev_user_file_credentials_are_never_shadowed() {
+        let home = temp_dir();
+        let dev = Credentials {
+            dev_user_id: Some("dev-user".into()),
+            ..Credentials::default()
+        };
+        let other_dev = Credentials {
+            dev_user_id: Some("other-dev-user".into()),
+            ..Credentials::default()
+        };
+        assert!(save_credentials_for(home.path(), "https://api.example/", &dev).is_ok());
+        assert!(save_credentials_for(home.path(), "https://other.example", &other_dev).is_ok());
+        let loaded = load_credentials_for(home.path(), "https://api.example");
+        assert_eq!(loaded.dev_user_id.as_deref(), Some("dev-user"));
+        assert!(loaded.access_token.is_none());
+        assert_eq!(
+            load_credentials_for(home.path(), "https://other.example")
+                .dev_user_id
+                .as_deref(),
+            Some("other-dev-user")
+        );
+        clear_credentials_for(home.path(), "https://api.example");
+        assert!(load_credentials_for(home.path(), "https://api.example")
+            .dev_user_id
+            .is_none());
+        assert_eq!(
+            load_credentials_for(home.path(), "https://other.example")
+                .dev_user_id
+                .as_deref(),
+            Some("other-dev-user")
+        );
+    }
+
+    #[test]
+    fn file_backed_credentials_are_isolated_by_api_url() {
+        let home = temp_dir();
+        let first = Credentials {
+            access_token: Some("first-token".into()),
+            ..Credentials::default()
+        };
+        let second = Credentials {
+            access_token: Some("second-token".into()),
+            ..Credentials::default()
+        };
+        assert!(save_credentials_for(home.path(), "https://first.example", &first).is_ok());
+        assert!(save_credentials_for(home.path(), "https://second.example", &second).is_ok());
+        assert_eq!(
+            load_credentials_for(home.path(), "https://first.example")
+                .access_token
+                .as_deref(),
+            Some("first-token")
+        );
+        assert_eq!(
+            load_credentials_for(home.path(), "https://second.example")
+                .access_token
+                .as_deref(),
+            Some("second-token")
+        );
+        clear_credentials_for(home.path(), "https://first.example");
+        assert!(load_credentials_for(home.path(), "https://first.example")
+            .access_token
+            .is_none());
+        assert_eq!(
+            load_credentials_for(home.path(), "https://second.example")
+                .access_token
+                .as_deref(),
+            Some("second-token")
+        );
+    }
+
+    #[test]
+    fn legacy_file_is_not_assigned_to_an_unknown_api_url() {
+        let home = temp_dir();
+        let legacy = Credentials {
+            dev_user_id: Some("legacy-dev-user".into()),
+            ..Credentials::default()
+        };
+        assert!(save_credentials(home.path(), &legacy).is_ok());
+        assert!(load_credentials_for(home.path(), "https://new.example")
+            .dev_user_id
+            .is_none());
+        assert_eq!(
+            load_credentials(home.path()).dev_user_id.as_deref(),
+            Some("legacy-dev-user")
+        );
+        let api = crate::config::RoninConfig::default().api_url;
+        assert_eq!(
+            load_credentials_for(home.path(), &api).dev_user_id,
+            legacy.dev_user_id
+        );
+        let scoped = Credentials {
+            access_token: Some("new-token".into()),
+            ..Credentials::default()
+        };
+        assert!(save_credentials_for(home.path(), &api, &scoped).is_ok());
+        assert_eq!(
+            load_credentials_for(home.path(), &api).access_token,
+            scoped.access_token
+        );
+        clear_credentials_for(home.path(), &api);
+        assert!(load_credentials_for(home.path(), &api)
+            .dev_user_id
+            .is_none());
+    }
+
+    #[test]
+    fn keychain_accounts_are_scoped_by_home_and_normalized_url() {
+        let first = temp_dir();
+        let second = temp_dir();
+        let api = "https://api.example";
+        assert_eq!(
+            keychain_account(first.path(), api),
+            keychain_account(first.path(), "https://api.example/")
+        );
+        assert_ne!(
+            keychain_account(first.path(), api),
+            keychain_account(second.path(), api)
+        );
+        assert_ne!(
+            keychain_account(first.path(), api),
+            keychain_account(first.path(), "https://other.example")
+        );
+        assert_ne!(
+            keychain_account(first.path(), api),
+            legacy_keychain_account(api)
+        );
+        assert!(!is_user_home(first.path()));
+    }
+
+    #[test]
+    fn user_home_dir_is_not_empty() {
+        assert!(!user_home_dir().as_os_str().is_empty());
     }
 }

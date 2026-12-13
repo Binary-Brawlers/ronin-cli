@@ -1,10 +1,11 @@
 use async_trait::async_trait;
-use futures::stream;
+use futures::{stream, StreamExt};
 use ronin_agent_core::*;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 struct Scripted {
+    stall: bool,
     rounds: Mutex<Vec<Vec<GenerationStreamEvent>>>,
     requests: Mutex<Vec<AgentCompletionRequest>>,
 }
@@ -15,11 +16,22 @@ impl CompletionClient for Scripted {
         request: AgentCompletionRequest,
         _: &CancellationToken,
     ) -> Result<CompletionStream, AgentLoopError> {
-        self.requests.lock().unwrap().push(request);
-        let events = self.rounds.lock().unwrap().remove(0).into_iter().map(Ok);
+        match self.requests.lock() {
+            Ok(mut requests) => requests.push(request),
+            Err(error) => panic!("requests mutex poisoned: {error}"),
+        }
+        let round = match self.rounds.lock() {
+            Ok(mut rounds) => rounds.remove(0),
+            Err(error) => panic!("rounds mutex poisoned: {error}"),
+        };
+        let events = stream::iter(round.into_iter().map(Ok));
         Ok(CompletionStream {
             generation_id: "g".into(),
-            events: Box::pin(stream::iter(events)),
+            events: if self.stall {
+                Box::pin(events.chain(stream::pending()))
+            } else {
+                Box::pin(events)
+            },
         })
     }
     async fn resume_completion(
@@ -62,13 +74,47 @@ impl AgentTool for EchoTool {
         AgentToolKind::Read
     }
     async fn execute(&self, args: &serde_json::Value, _: &CancellationToken) -> ToolResult {
-        ToolResult::ok(args["value"].as_str().unwrap())
+        match args["value"].as_str() {
+            Some(value) => ToolResult::ok(value),
+            None => panic!("missing echo value"),
+        }
+    }
+}
+
+fn loop_options(client: Arc<Scripted>) -> AgentLoopOptions {
+    AgentLoopOptions {
+        client,
+        model: "m".into(),
+        messages: vec![AgentMessage::user("go")],
+        tools: vec![Arc::new(EchoTool)],
+        max_rounds: 5,
+        max_credits_micro: None,
+        temperature: None,
+        max_output_tokens: None,
+        context_window: None,
+        context_limit_ratio: 0.9,
+        session_id: None,
+        cache_control: true,
+        web_search: false,
+        authorizer: None,
+        cancel: CancellationToken::new(),
+        resume_generation_id: None,
+        on_event: None,
+        on_checkpoint: None,
+    }
+}
+
+async fn run_loop(options: AgentLoopOptions) -> AgentLoopResult {
+    match run_agent_loop(options).await {
+        Ok(result) => result,
+        Err(error) => panic!("agent loop failed: {error}"),
     }
 }
 
 #[tokio::test]
 async fn executes_tool_round_then_completes() {
     let client = Arc::new(Scripted {
+        stall: false,
         requests: Mutex::new(vec![]),
         rounds: Mutex::new(vec![
             vec![
@@ -107,28 +153,7 @@ async fn executes_tool_round_then_completes() {
             ],
         ]),
     });
-    let result = run_agent_loop(AgentLoopOptions {
-        client,
-        model: "m".into(),
-        messages: vec![AgentMessage::user("go")],
-        tools: vec![Arc::new(EchoTool)],
-        max_rounds: 5,
-        max_credits_micro: None,
-        temperature: None,
-        max_output_tokens: None,
-        context_window: None,
-        context_limit_ratio: 0.9,
-        session_id: None,
-        cache_control: true,
-        web_search: false,
-        authorizer: None,
-        cancel: CancellationToken::new(),
-        resume_generation_id: None,
-        on_event: None,
-        on_checkpoint: None,
-    })
-    .await
-    .unwrap();
+    let result = run_loop(loop_options(client)).await;
     assert_eq!(result.final_text, "finished");
     assert_eq!(result.cost_micro, 12);
     assert_eq!(result.stop_reason, AgentStopReason::Complete);
@@ -158,6 +183,7 @@ impl UserQuestioner for OneAnswer {
 #[tokio::test]
 async fn interaction_call_defers_sibling_tools() {
     let client = Arc::new(Scripted {
+        stall: false,
         requests: Mutex::new(vec![]),
         rounds: Mutex::new(vec![
             vec![
@@ -197,7 +223,7 @@ async fn interaction_call_defers_sibling_tools() {
             }],
         ]),
     });
-    let result = run_agent_loop(AgentLoopOptions {
+    let result = run_loop(AgentLoopOptions {
         client,
         model: "m".into(),
         messages: vec![AgentMessage::user("go")],
@@ -220,8 +246,7 @@ async fn interaction_call_defers_sibling_tools() {
         on_event: None,
         on_checkpoint: None,
     })
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(
         &result.messages[2],
         AgentMessage::Tool { content, .. } if content.contains("deferred_for_user_input")
@@ -235,6 +260,7 @@ async fn interaction_call_defers_sibling_tools() {
 #[tokio::test]
 async fn resumed_pending_interaction_is_represented_and_completed() {
     let client = Arc::new(Scripted {
+        stall: false,
         requests: Mutex::new(vec![]),
         rounds: Mutex::new(vec![vec![GenerationStreamEvent::Done {
             message_id: None,
@@ -259,7 +285,7 @@ async fn resumed_pending_interaction_is_represented_and_completed() {
         })
         .to_string(),
     };
-    let result = run_agent_loop(AgentLoopOptions {
+    let result = run_loop(AgentLoopOptions {
         client,
         model: "m".into(),
         messages: vec![
@@ -285,8 +311,7 @@ async fn resumed_pending_interaction_is_represented_and_completed() {
         on_event: None,
         on_checkpoint: None,
     })
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(
         &result.messages[2],
         AgentMessage::Tool { content, .. } if content.contains("selectedOptionIds")
@@ -296,6 +321,7 @@ async fn resumed_pending_interaction_is_represented_and_completed() {
 #[tokio::test]
 async fn budget_stops_between_rounds() {
     let client = Arc::new(Scripted {
+        stall: false,
         requests: Mutex::new(vec![]),
         rounds: Mutex::new(vec![vec![
             GenerationStreamEvent::ToolCall {
@@ -311,7 +337,7 @@ async fn budget_stops_between_rounds() {
             },
         ]]),
     });
-    let result = run_agent_loop(AgentLoopOptions {
+    let result = run_loop(AgentLoopOptions {
         client: client.clone(),
         model: "m".into(),
         messages: vec![AgentMessage::user("go")],
@@ -331,8 +357,175 @@ async fn budget_stops_between_rounds() {
         on_event: None,
         on_checkpoint: None,
     })
-    .await
-    .unwrap();
-    assert_eq!(client.requests.lock().unwrap()[0].max_cost_micro, Some(10));
+    .await;
+    match client.requests.lock() {
+        Ok(requests) => assert_eq!(requests[0].max_cost_micro, Some(10)),
+        Err(error) => panic!("requests mutex poisoned: {error}"),
+    }
     assert_eq!(result.stop_reason, AgentStopReason::BudgetExhausted);
+}
+
+fn scripted_round(events: Vec<GenerationStreamEvent>, stall: bool) -> Arc<Scripted> {
+    Arc::new(Scripted {
+        stall,
+        requests: Mutex::new(vec![]),
+        rounds: Mutex::new(vec![events]),
+    })
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_stream_preserves_only_received_text() {
+    for text in ["", "partial"] {
+        let mut events = Vec::new();
+        let mut history = vec![AgentMessage::user("go")];
+        if !text.is_empty() {
+            events.push(GenerationStreamEvent::Delta { text: text.into() });
+            history.push(AgentMessage::Assistant {
+                content: text.into(),
+                tool_calls: None,
+            });
+        }
+        let options = loop_options(scripted_round(events, true));
+        let cancel = options.cancel.clone();
+        let mut future = Box::pin(run_loop(options));
+        assert!(futures::poll!(&mut future).is_pending());
+        cancel.cancel();
+        let result = match tokio::time::timeout(std::time::Duration::from_secs(1), future).await {
+            Ok(result) => result,
+            Err(_) => panic!("cancelled loop still waiting for stream"),
+        };
+        assert_eq!(result.stop_reason, AgentStopReason::Aborted);
+        assert_eq!(result.final_text, text);
+        assert_eq!(result.messages, history);
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_stalled_loop_releases_the_stop_listener() {
+    let client = scripted_round(vec![], true);
+    let mut future = Box::pin(run_agent_loop(loop_options(client.clone())));
+    assert!(futures::poll!(&mut future).is_pending());
+    drop(future);
+    assert_listener_released(&client).await;
+}
+
+#[tokio::test]
+async fn stream_error_releases_the_stop_listener() {
+    let client = scripted_round(
+        vec![GenerationStreamEvent::Error {
+            code: "failed".into(),
+            message: "stream failed".into(),
+            retryable: false,
+        }],
+        false,
+    );
+    match run_agent_loop(loop_options(client.clone())).await {
+        Err(error) => assert_eq!(error.code, "failed"),
+        Ok(_) => panic!("stream error was ignored"),
+    }
+    assert_listener_released(&client).await;
+}
+
+async fn assert_listener_released(client: &Arc<Scripted>) {
+    // Tokio may need more than one scheduler turn to drop the aborted task.
+    let released = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while Arc::strong_count(client) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(released.is_ok(), "stop listener retained the client");
+}
+
+#[tokio::test]
+async fn empty_finishes_leave_history_unchanged() {
+    for (finish_reason, expected) in [
+        (FinishReason::Complete, AgentStopReason::Complete),
+        (FinishReason::Stopped, AgentStopReason::Stopped),
+    ] {
+        let done = GenerationStreamEvent::Done {
+            message_id: None,
+            usage: None,
+            cost_micro: None,
+            finish_reason,
+        };
+        let result = run_loop(loop_options(scripted_round(vec![done], false))).await;
+        assert_eq!(result.stop_reason, expected);
+        assert_eq!(result.messages, vec![AgentMessage::user("go")]);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_answers_remaining_new_and_pending_calls_without_replaying_them() {
+    let calls: Vec<_> = ["first", "second", "third"]
+        .into_iter()
+        .map(|id| AgentToolCall {
+            id: id.into(),
+            name: "echo".into(),
+            arguments: serde_json::json!({"value": id}).to_string(),
+        })
+        .collect();
+    let mut events: Vec<_> = calls
+        .iter()
+        .map(|call| GenerationStreamEvent::ToolCall {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        })
+        .collect();
+    events.push(GenerationStreamEvent::Done {
+        message_id: None,
+        usage: None,
+        cost_micro: None,
+        finish_reason: FinishReason::ToolCalls,
+    });
+    let assistant = AgentMessage::Assistant {
+        content: String::new(),
+        tool_calls: Some(calls),
+    };
+    for pending in [false, true] {
+        let mut options = loop_options(scripted_round(events.clone(), false));
+        options.max_rounds = 1;
+        if pending {
+            options.messages.push(assistant.clone());
+        }
+        let cancel = options.cancel.clone();
+        options.on_event = Some(Arc::new(move |event| {
+            if let AgentLoopEvent::ToolEnd(_, _, _, id, ..) = event {
+                assert_eq!(id, "first");
+                cancel.cancel();
+            }
+        }));
+        let result = run_loop(options).await;
+        assert_eq!(result.stop_reason, AgentStopReason::Aborted);
+        assert_eq!(
+            result.messages,
+            vec![
+                AgentMessage::user("go"),
+                assistant.clone(),
+                AgentMessage::Tool {
+                    tool_call_id: "first".into(),
+                    content: "first".into(),
+                },
+                AgentMessage::Tool {
+                    tool_call_id: "second".into(),
+                    content: "Cancelled by user.".into(),
+                },
+                AgentMessage::Tool {
+                    tool_call_id: "third".into(),
+                    content: "Cancelled by user.".into(),
+                },
+            ]
+        );
+
+        let mut next = loop_options(scripted_round(vec![], false));
+        next.messages = result.messages;
+        next.messages.push(AgentMessage::user("next prompt"));
+        next.on_event = Some(Arc::new(|event| {
+            if let AgentLoopEvent::ToolStart(_, _, id) = event {
+                panic!("replayed tool call {id}");
+            }
+        }));
+        assert_eq!(run_loop(next).await.stop_reason, AgentStopReason::Complete);
+    }
 }
