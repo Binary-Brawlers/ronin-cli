@@ -22,7 +22,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::PermissionMode;
+use crate::{
+    config::PermissionMode,
+    storage::{atomic_json, secure_dir},
+};
 
 const CODEX_PREFIX: &str = "codex/";
 const CLAUDE_PREFIX: &str = "claude/";
@@ -128,10 +131,14 @@ impl HarnessRegistry {
     }
 
     pub fn configure(&self, cwd: &Path, permission_mode: PermissionMode) {
-        *self.context.write().expect("harness context lock poisoned") = HarnessContext {
+        let context = HarnessContext {
             cwd: cwd.to_path_buf(),
             permission_mode,
         };
+        match self.context.write() {
+            Ok(mut guard) => *guard = context,
+            Err(poisoned) => *poisoned.into_inner() = context,
+        }
     }
 
     pub fn handles_model(model: &str) -> bool {
@@ -141,10 +148,7 @@ impl HarnessRegistry {
     }
 
     pub fn cancel_generation(&self, generation_id: &str) -> bool {
-        let cancellation = self
-            .cancellations
-            .lock()
-            .expect("harness cancellation lock poisoned")
+        let cancellation = lock_or_recover(&self.cancellations)
             .get(generation_id)
             .cloned();
         if let Some(cancellation) = cancellation {
@@ -192,34 +196,25 @@ impl HarnessRegistry {
     }
 
     pub async fn models(&self) -> Vec<ModelSummary> {
-        let statuses = self.statuses().await;
-        let is_ready = |kind: HarnessKind| {
-            statuses
-                .iter()
-                .any(|status| status.kind == kind && status.installed && status.authenticated)
-        };
-        let (codex, opencode) = tokio::join!(
-            async {
-                if is_ready(HarnessKind::Codex) {
-                    codex_models().await
-                } else {
-                    vec![]
-                }
-            },
-            async {
-                if is_ready(HarnessKind::OpenCode) {
-                    opencode_models().await
-                } else {
-                    vec![]
-                }
-            },
+        let (codex, claude, opencode) = tokio::join!(
+            models_for_kind(HarnessKind::Codex),
+            models_for_kind(HarnessKind::Claude),
+            models_for_kind(HarnessKind::OpenCode),
         );
         let mut models = codex;
-        if is_ready(HarnessKind::Claude) {
-            models.extend(claude_models());
-        }
+        models.extend(claude);
         models.extend(opencode);
         models
+    }
+
+    /// Models offered by the one harness that owns `model_id`, probing and
+    /// listing only that harness. Empty when no harness owns the id, or the
+    /// owner is not installed and authenticated.
+    pub async fn models_for_model(&self, model_id: &str) -> Vec<ModelSummary> {
+        match split_model(model_id) {
+            Some((kind, _)) => models_for_kind(kind).await,
+            None => vec![],
+        }
     }
 
     fn context(&self) -> HarnessContext {
@@ -230,10 +225,10 @@ impl HarnessRegistry {
     }
 
     fn native_session(&self, ronin_session_id: Option<&str>, kind: HarnessKind) -> Option<String> {
-        let id = ronin_session_id?;
-        self.sessions
-            .lock()
-            .expect("native session lock poisoned")
+        let Some(id) = ronin_session_id else {
+            return None;
+        };
+        lock_or_recover(&self.sessions)
             .sessions
             .get(&native_session_key(id, kind))
             .filter(|session| session.harness == kind.id())
@@ -257,6 +252,25 @@ impl HarnessRegistry {
         self.update_native_sessions(|sessions| {
             sessions.sessions.insert(key.clone(), session.clone());
         });
+    }
+
+    /// [`Self::save_native_session`] on the blocking pool, so the file lock
+    /// and disk write never stall an async worker thread.
+    async fn save_native_session_off_thread(
+        &self,
+        ronin_session_id: Option<&str>,
+        kind: HarnessKind,
+        native_id: &str,
+    ) {
+        let Some(id) = ronin_session_id else {
+            return;
+        };
+        let (registry, id, native_id) = (self.clone(), id.to_string(), native_id.to_string());
+        // A JoinError means the save panicked; the run itself can continue.
+        let _ = tokio::task::spawn_blocking(move || {
+            registry.save_native_session(Some(&id), kind, &native_id)
+        })
+        .await;
     }
 
     /// Forgets every native harness session linked to `ronin_session_id`, so
@@ -455,6 +469,20 @@ fn split_model(model: &str) -> Option<(HarnessKind, String)> {
     model
         .strip_prefix(OPENCODE_PREFIX)
         .map(|model| (HarnessKind::OpenCode, model.into()))
+}
+
+/// Models from `kind`, or none unless it is installed and authenticated.
+/// Claude's list is static, so it needs no listing subprocess.
+async fn models_for_kind(kind: HarnessKind) -> Vec<ModelSummary> {
+    let status = probe_status_with_timeout(kind).await;
+    if !(status.installed && status.authenticated) {
+        return vec![];
+    }
+    match kind {
+        HarnessKind::Codex => codex_models().await,
+        HarnessKind::Claude => claude_models(),
+        HarnessKind::OpenCode => opencode_models().await,
+    }
 }
 
 async fn probe_status_with_timeout(kind: HarnessKind) -> HarnessStatus {
@@ -885,6 +913,8 @@ async fn run_harness(
     });
     let mut output = HarnessOutput::default();
     let mut usage = None;
+    // Harnesses repeat their session id on many events; persist only changes.
+    let mut known_native_id = native_session.map(str::to_string);
     // Race the whole exchange, including blocked pipe writes, event delivery,
     // process exit and descendants holding stderr open, against cancellation.
     let exchange = async {
@@ -913,7 +943,12 @@ async fn run_harness(
                 continue;
             };
             if let Some(native_id) = native_session_id(kind, &value) {
-                registry.save_native_session(ronin_session_id, kind, &native_id);
+                if known_native_id.as_deref() != Some(native_id.as_str()) {
+                    registry
+                        .save_native_session_off_thread(ronin_session_id, kind, &native_id)
+                        .await;
+                    known_native_id = Some(native_id);
+                }
             }
             if let Some(next_usage) = extract_usage(&value) {
                 usage = Some(next_usage);
@@ -1119,10 +1154,13 @@ fn native_sessions_path(home: &Path) -> PathBuf {
 }
 
 fn load_native_sessions(home: &Path) -> NativeSessions {
-    std::fs::read_to_string(native_sessions_path(home))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    match std::fs::read_to_string(native_sessions_path(home)) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(sessions) => sessions,
+            Err(_) => NativeSessions::default(),
+        },
+        Err(_) => NativeSessions::default(),
+    }
 }
 
 /// Reloads the session map from disk, applies `mutate`, and writes it back
@@ -1136,7 +1174,7 @@ fn update_native_sessions_on_disk(
     let Some(dir) = path.parent() else {
         return Err(std::io::Error::other("harness session path has no parent"));
     };
-    if let Err(error) = std::fs::create_dir_all(dir) {
+    if let Err(error) = secure_dir(dir) {
         return Err(error);
     }
     let lock = match std::fs::OpenOptions::new()
@@ -1154,33 +1192,11 @@ fn update_native_sessions_on_disk(
     }
     let mut latest = load_native_sessions(home);
     mutate(&mut latest);
-    let result = persist_native_sessions(&path, &latest);
+    let result = atomic_json(&path, &latest);
     let _ = FileExt::unlock(&lock);
     match result {
         Ok(()) => Ok(latest),
         Err(error) => Err(error),
-    }
-}
-
-fn persist_native_sessions(path: &Path, sessions: &NativeSessions) -> std::io::Result<()> {
-    use std::io::Write;
-    let Some(dir) = path.parent() else {
-        return Err(std::io::Error::other("harness session path has no parent"));
-    };
-    let raw = match serde_json::to_vec_pretty(sessions) {
-        Ok(raw) => raw,
-        Err(error) => return Err(std::io::Error::other(error)),
-    };
-    let mut temp = match tempfile::NamedTempFile::new_in(dir) {
-        Ok(temp) => temp,
-        Err(error) => return Err(error),
-    };
-    if let Err(error) = temp.write_all(&raw) {
-        return Err(error);
-    }
-    match temp.persist(path) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(error.error),
     }
 }
 
@@ -1203,6 +1219,60 @@ mod tests {
             Some((HarnessKind::OpenCode, "openai/gpt-test".into()))
         );
         assert_eq!(split_model("openrouter/model"), None);
+    }
+
+    #[tokio::test]
+    async fn models_for_model_ignores_ids_no_harness_owns() {
+        let home = temp_dir();
+        let registry = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        // No harness owns these ids, so nothing is probed or listed.
+        assert!(registry
+            .models_for_model("openrouter/model")
+            .await
+            .is_empty());
+        assert!(registry.models_for_model("codex").await.is_empty());
+    }
+
+    #[test]
+    fn native_session_file_is_compact_and_owner_only() {
+        let home = temp_dir();
+        let registry = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        registry.save_native_session(Some("ronin-id"), HarnessKind::Codex, "native-id");
+        let path = native_sessions_path(home.path());
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => assert_eq!(raw.matches('\n').count(), 1, "{raw}"),
+            Err(error) => panic!("read: {error}"),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::metadata(&path) {
+                Ok(metadata) => assert_eq!(metadata.permissions().mode() & 0o777, 0o600),
+                Err(error) => panic!("metadata: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_thread_save_persists_the_native_session() {
+        let home = temp_dir();
+        let registry = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        registry
+            .save_native_session_off_thread(Some("ronin-id"), HarnessKind::OpenCode, "ses_1")
+            .await;
+        registry
+            .save_native_session_off_thread(None, HarnessKind::Codex, "ignored")
+            .await;
+        let restored = HarnessRegistry::new(home.path(), home.path(), PermissionMode::Default);
+        assert_eq!(
+            restored
+                .native_session(Some("ronin-id"), HarnessKind::OpenCode)
+                .as_deref(),
+            Some("ses_1")
+        );
+        assert!(restored
+            .native_session(Some("ronin-id"), HarnessKind::Codex)
+            .is_none());
     }
 
     #[test]

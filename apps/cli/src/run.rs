@@ -13,7 +13,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 pub struct RunRequest<'a> {
@@ -198,22 +198,64 @@ fn apply_checkpoint(
     };
 }
 
+/// Serializes disk writes while keeping only the newest waiting checkpoint.
+#[derive(Default)]
+struct CheckpointQueue {
+    pending: Mutex<Option<LocalSession>>,
+    ready: Notify,
+}
+
+impl CheckpointQueue {
+    fn enqueue(&self, session: LocalSession) {
+        *lock(&self.pending) = Some(session);
+        self.ready.notify_one();
+    }
+
+    async fn write(
+        self: Arc<Self>,
+        store: Arc<SessionStore>,
+        shutdown: CancellationToken,
+    ) -> Result<(), String> {
+        let mut latest = Ok(());
+        loop {
+            tokio::select! {
+                _ = self.ready.notified() => {}
+                _ = shutdown.cancelled() => {}
+            }
+            // Shutdown is signalled only after the last enqueue.
+            let closing = shutdown.is_cancelled();
+            let snapshot = lock(&self.pending).take();
+            if let Some(snapshot) = snapshot {
+                latest = save_session(store.clone(), snapshot).await.map(|_| ());
+            }
+            if closing {
+                return latest;
+            }
+        }
+    }
+}
+
+async fn save_session(
+    store: Arc<SessionStore>,
+    session: LocalSession,
+) -> Result<LocalSession, String> {
+    match tokio::task::spawn_blocking(move || store.save(&session)).await {
+        Ok(Ok(saved)) => Ok(saved),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub async fn run_prompt(
     client: RoninApiClient,
     config: &RoninConfig,
     store: Arc<SessionStore>,
     request: RunRequest<'_>,
 ) -> Result<RunOutcome, String> {
-    let models = match client.models().await {
-        Ok(models) => models,
+    let selected = match client.resolve_model(request.model).await {
+        Ok(Some(model)) if model.supports_tools => model,
         Err(error) => return Err(error.to_string()),
-    };
-    let selected = match models
-        .iter()
-        .find(|model| model.model_id == request.model && model.supports_tools)
-    {
-        Some(model) => model,
-        None => {
+        Ok(_) => {
             return Err(format!(
                 "Model {} is unavailable or does not support tools.",
                 request.model
@@ -287,42 +329,43 @@ pub async fn run_prompt(
         None
     };
     let invocation_start_cost = session.cost_micro;
-    let prior_model = models.iter().find(|model| model.model_id == session.model);
-    let switching_smaller =
-        prior_model.is_some_and(|prior| selected.context_window < prior.context_window);
+    let switching_smaller = if !external_harness && session.model != request.model {
+        match client.resolve_model(&session.model).await {
+            Ok(Some(prior)) => selected.context_window < prior.context_window,
+            Ok(None) | Err(_) => false,
+        }
+    } else {
+        false
+    };
     let used_tokens = session
         .last_usage
         .as_ref()
         .map(|usage| usage.input_tokens + usage.output_tokens);
-    let multiple_turns = session
-        .messages
-        .iter()
-        .filter(|message| matches!(message, AgentMessage::User { .. }))
-        .count()
-        > 1;
     let switch_needs_compaction = switching_smaller
-        && used_tokens.map_or(multiple_turns, |tokens| {
-            tokens as f64 / selected.context_window as f64 >= 0.8
-        });
+        && match used_tokens {
+            Some(tokens) => tokens as f64 / selected.context_window as f64 >= 0.8,
+            None => session
+                .messages
+                .iter()
+                .filter(|message| matches!(message, AgentMessage::User { .. }))
+                .nth(1)
+                .is_some(),
+        };
     let context_nearly_full = session
         .context_percent
         .is_some_and(|percent| percent >= 0.8);
     if !external_harness && (context_nearly_full || switch_needs_compaction) {
-        let configured_internal = config
-            .internal_model
-            .as_ref()
-            .and_then(|id| models.iter().find(|model| &model.model_id == id));
-        let internal = match configured_internal {
-            Some(model) => model,
-            None => selected,
+        let internal = match config.internal_model.as_deref() {
+            Some(id) if id != request.model => match client.resolve_model(id).await {
+                Ok(Some(model)) => model.model_id,
+                Ok(None) | Err(_) => selected.model_id.clone(),
+            },
+            _ => selected.model_id.clone(),
         };
-        if config.internal_model.as_deref() != Some(&internal.model_id) {
+        if config.internal_model.as_deref() != Some(&internal) {
             let warning = RunWarning {
                 code: "internal_model_fallback".into(),
-                message: format!(
-                    "No eligible internal_model is configured; using {}.",
-                    internal.model_id
-                ),
+                message: format!("No eligible internal_model is configured; using {internal}."),
             };
             publish(&request.event_tx, RunEvent::Warning(warning.clone()));
             warnings.push(warning);
@@ -330,7 +373,7 @@ pub async fn run_prompt(
         publish(
             &request.event_tx,
             RunEvent::CompactionStarted {
-                model: internal.model_id.clone(),
+                model: internal.clone(),
             },
         );
         let before = session.cost_micro;
@@ -342,7 +385,7 @@ pub async fn run_prompt(
             &client,
             &store,
             session,
-            &internal.model_id,
+            &internal,
             remaining_compaction_budget,
         )
         .await
@@ -353,7 +396,7 @@ pub async fn run_prompt(
         publish(
             &request.event_tx,
             RunEvent::CompactionCompleted {
-                model: internal.model_id.clone(),
+                model: internal,
                 cost_micro: session.cost_micro.saturating_sub(before),
             },
         );
@@ -375,9 +418,9 @@ pub async fn run_prompt(
             .find(|line| !line.is_empty())
             .map(|line| line.chars().take(80).collect());
     }
-    let mut invocation_messages = session.messages.clone();
+    let mut invocation_messages = std::mem::take(&mut session.messages);
     if !request.prompt.trim().is_empty() {
-        session.pending_turn_base = Some(session.messages.len());
+        session.pending_turn_base = Some(invocation_messages.len());
         invocation_messages.push(AgentMessage::user(request.prompt));
     }
     let permissions: Arc<dyn PermissionAuthorizer> = match request.authorizer {
@@ -396,14 +439,20 @@ pub async fn run_prompt(
             Err(error) => return Err(error),
         },
     };
-    let session_cell = Arc::new(Mutex::new(session.clone()));
-    let turn_cell = Arc::new(Mutex::new(TurnRecord::new(session.activity.clone())));
-    let checkpoint_cell = session_cell.clone();
-    let checkpoint_turn = turn_cell.clone();
-    let checkpoint_store = store.clone();
-    let checkpoint_tx = request.event_tx.clone();
     let base_cost = session.cost_micro;
     let base_rounds = session.rounds;
+    let provider_session_id = session.provider_session_id.clone();
+    let resume_generation_id = session.active_generation_id.take();
+    let turn = TurnRecord::new(std::mem::take(&mut session.activity));
+    let turn_cell = Arc::new(Mutex::new(turn));
+    let session_cell = Arc::new(Mutex::new(session));
+    let checkpoint_cell = session_cell.clone();
+    let checkpoint_turn = turn_cell.clone();
+    let checkpoint_tx = request.event_tx.clone();
+    let checkpoints = Arc::new(CheckpointQueue::default());
+    let shutdown = CancellationToken::new();
+    let writer = tokio::spawn(checkpoints.clone().write(store.clone(), shutdown.clone()));
+    let shutdown_guard = shutdown.drop_guard();
     let on_checkpoint = Arc::new(move |checkpoint: AgentLoopCheckpoint| {
         let mut current = lock(&checkpoint_cell);
         apply_checkpoint(
@@ -413,16 +462,18 @@ pub async fn run_prompt(
             base_rounds,
             &lock(&checkpoint_turn),
         );
-        if let Ok(saved) = checkpoint_store.save(&current) {
-            *current = saved;
-            publish(
-                &checkpoint_tx,
-                RunEvent::Checkpoint {
-                    session_id: current.id.clone(),
-                    checkpoint,
-                },
-            );
+        // finish() always emits the result's messages and turn data here.
+        // Persist that terminal snapshot once, with the final model and turn flags.
+        if checkpoint.phase != "terminal" {
+            checkpoints.enqueue(current.clone());
         }
+        publish(
+            &checkpoint_tx,
+            RunEvent::Checkpoint {
+                session_id: current.id.clone(),
+                checkpoint,
+            },
+        );
     });
     let agent_tx = request.event_tx.clone();
     let event_turn = turn_cell.clone();
@@ -449,45 +500,58 @@ pub async fn run_prompt(
         max_output_tokens: None,
         context_window: Some(selected.context_window),
         context_limit_ratio: 0.9,
-        session_id: Some(session.provider_session_id.clone()),
+        session_id: Some(provider_session_id),
         cache_control: true,
         web_search: request.web_search,
         authorizer: Some(permissions),
         cancel,
-        resume_generation_id: session.active_generation_id.clone(),
+        resume_generation_id,
         on_event: Some(on_event),
         on_checkpoint: Some(on_checkpoint),
     })
     .await;
+    // Drain before error recovery or the final save so an older write cannot win.
+    drop(shutdown_guard);
+    let flush = writer.await;
+    let mut session = match Arc::into_inner(session_cell) {
+        Some(cell) => match cell.into_inner() {
+            Ok(session) => session,
+            Err(poisoned) => poisoned.into_inner(),
+        },
+        None => return Err("Session still in use after the agent loop.".into()),
+    };
     let result = match loop_result {
         Ok(result) => result,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => {
+            // Retry a failed flush once, preserving the original agent error.
+            if !matches!(flush, Ok(Ok(()))) {
+                if let Err(message) = save_session(store, session).await {
+                    publish(
+                        &request.event_tx,
+                        RunEvent::Warning(RunWarning {
+                            code: "checkpoint_failed".into(),
+                            message,
+                        }),
+                    );
+                }
+            }
+            return Err(error.to_string());
+        }
     };
-
-    session = lock(&session_cell).clone();
-    session.model = selected.model_id.clone();
+    session.model = selected.model_id;
     if session.model_history.last() != Some(&session.model) {
         session.model_history.push(session.model.clone());
     }
-    session.messages = result.messages.clone();
-    session.active_generation_id = None;
-    session.stop_reason = Some(result.stop_reason.clone());
-    session.state = SessionState::Completed;
     session.pending_turn_base = None;
-    let (file_changes, affected_paths, commands) = {
-        let turn = lock(&turn_cell);
-        (
-            turn.changes.clone(),
-            turn.affected_paths.clone(),
-            turn.commands.clone(),
-        )
-    };
-    session.last_turn_changes = file_changes.clone();
-    session.last_turn_affected_paths = affected_paths.clone();
-    session.last_turn_commands = commands.clone();
-    session = match store.save(&session) {
+    let TurnRecord {
+        changes: file_changes,
+        affected_paths,
+        commands,
+        ..
+    } = std::mem::take(&mut *lock(&turn_cell));
+    session = match save_session(store, session).await {
         Ok(session) => session,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error),
     };
     if !external_harness {
         let sync_result = tokio::time::timeout(
@@ -797,17 +861,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interrupted_checkpoint_persists_turn_changes_for_diff_and_undo() {
+    #[tokio::test]
+    async fn interrupted_checkpoint_persists_turn_changes_for_diff_and_undo() {
         let home = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => panic!("tempdir: {error}"),
         };
-        let store = SessionStore::new(home.path());
+        let store = Arc::new(SessionStore::new(home.path()));
         let mut session = match store.create(home.path(), "openai/test", vec![]) {
             Ok(session) => session,
             Err(error) => panic!("create: {error}"),
         };
+        let checkpoints = Arc::new(CheckpointQueue::default());
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(checkpoints.clone().write(store.clone(), shutdown.clone()));
+        checkpoints.enqueue(session.clone());
         let mut turn = TurnRecord::default();
         turn.record(&bash_start("1", "touch a.txt"));
         turn.record(&tool_end(
@@ -833,10 +901,11 @@ mod tests {
         assert!(matches!(session.state, SessionState::Interrupted));
         assert_eq!(session.cost_micro, 15);
         assert_eq!(session.rounds, 3);
-        if let Err(error) = store.save(&session) {
-            panic!("save: {error}");
-        }
-        let reloaded = match store.load(&session.id) {
+        let id = session.id.clone();
+        checkpoints.enqueue(session);
+        shutdown.cancel();
+        assert!(matches!(writer.await, Ok(Ok(()))));
+        let reloaded = match store.load(&id) {
             Ok(session) => session,
             Err(error) => panic!("load: {error}"),
         };

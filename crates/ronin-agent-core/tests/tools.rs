@@ -364,3 +364,241 @@ async fn bash_drains_and_truncates_both_large_output_streams() {
         assert_eq!(text.len(), 24_000);
     }
 }
+
+#[tokio::test]
+async fn ignore_rules_follow_the_ancestor_chain_without_leaking_into_siblings() {
+    let dir = require_success(tempdir());
+    let root = dir.path();
+    for folder in ["a/b", "c"] {
+        require_success(std::fs::create_dir_all(root.join(folder)));
+    }
+    for (file, content) in [
+        (".gitignore", "*.log\n!keep.log\n"),
+        ("a/.roninignore", "hidden.txt\n"),
+        // A deeper file re-includes what its parent ignored, but only beneath itself.
+        ("a/b/.gitignore", "!hidden.txt\n"),
+        ("x.log", "x"),
+        ("keep.log", "x"),
+        ("a/hidden.txt", "x"),
+        ("a/visible.txt", "x"),
+        ("a/b/hidden.txt", "x"),
+        ("c/hidden.txt", "x"),
+    ] {
+        require_success(std::fs::write(root.join(file), content));
+    }
+    let tools = require_success(create_read_only_tools(root));
+    let cancel = CancellationToken::new();
+    for (path, should_be_ignored) in [
+        ("x.log", true),
+        ("keep.log", false),
+        ("a/hidden.txt", true),
+        ("a/visible.txt", false),
+        ("a/b/hidden.txt", false),
+        ("c/hidden.txt", false),
+    ] {
+        let result = tools[0].execute(&json!({ "path": path }), &cancel).await;
+        assert_eq!(
+            result.is_error, should_be_ignored,
+            "{path}: {}",
+            result.result
+        );
+        if should_be_ignored {
+            assert!(
+                result.result.contains("ignored"),
+                "{path}: {}",
+                result.result
+            );
+        }
+    }
+    for (path, present, absent) in [
+        (".", &["keep.log", "a/", "c/"][..], &["x.log"][..]),
+        ("a", &["visible.txt", "b/"][..], &["hidden.txt"][..]),
+        ("a/b", &["hidden.txt"][..], &[][..]),
+        ("c", &["hidden.txt"][..], &[][..]),
+    ] {
+        let result = tools[1].execute(&json!({ "path": path }), &cancel).await;
+        assert!(!result.is_error, "{path}: {}", result.result);
+        let entries: Vec<&str> = result.result.lines().skip(1).collect();
+        for name in present {
+            assert!(
+                entries.contains(name),
+                "{path} should list {name}: {entries:?}"
+            );
+        }
+        for name in absent {
+            assert!(
+                !entries.contains(name),
+                "{path} should hide {name}: {entries:?}"
+            );
+        }
+    }
+    let write = require_success(create_mutation_tools(root)).remove(0);
+    for (path, should_be_ignored) in [
+        ("a/new/hidden.txt", true),
+        ("c/new/hidden.txt", false),
+        ("new.log", true),
+    ] {
+        let result = write
+            .execute(&json!({ "path": path, "content": "x" }), &cancel)
+            .await;
+        assert_eq!(
+            result.is_error, should_be_ignored,
+            "{path}: {}",
+            result.result
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_dir_applies_ignore_files_inside_the_listed_directory() {
+    let dir = require_success(tempdir());
+    let folder = dir.path().join("pkg");
+    require_success(std::fs::create_dir_all(folder.join("build")));
+    require_success(std::fs::write(folder.join(".gitignore"), "build/\n"));
+    require_success(std::fs::write(folder.join("lib.rs"), "x"));
+    let list = require_success(create_read_only_tools(dir.path())).remove(1);
+    let result = list
+        .execute(&json!({ "path": "pkg" }), &CancellationToken::new())
+        .await;
+    assert!(!result.is_error, "{}", result.result);
+    assert!(result.result.contains("lib.rs"), "{}", result.result);
+    assert!(!result.result.contains("build/"), "{}", result.result);
+}
+
+#[test]
+fn detect_secret_finds_aws_keys_case_insensitively() {
+    for text in [
+        "AWS_SECRET_ACCESS_KEY=abc",
+        "export aws_secret_access_key=abc",
+        "prefix Aws_Secret_Access_Key=",
+    ] {
+        assert_eq!(detect_secret(text), Some("AWS secret"), "{text}");
+    }
+    assert_eq!(detect_secret("aws_secret_access_key is unset"), None);
+    assert_eq!(
+        detect_secret("-----BEGIN PRIVATE KEY----- AWS_SECRET_ACCESS_KEY="),
+        Some("private key")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_withholds_secrets_found_only_in_stderr() {
+    let dir = require_success(tempdir());
+    let bash = require_success(create_bash_tool(dir.path()));
+    let result = bash
+        .execute(
+            &json!({ "command": "printf clean; printf 'AWS_%s=x' SECRET_ACCESS_KEY >&2" }),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(
+        result.result.contains("withheld") && result.result.contains("AWS secret"),
+        "{}",
+        result.result
+    );
+}
+
+#[tokio::test]
+async fn long_results_truncate_on_character_boundaries() {
+    let dir = require_success(tempdir());
+    let read = require_success(create_read_only_tools(dir.path())).remove(0);
+    let cancel = CancellationToken::new();
+    // "a.txt (lines 1-1 of 1)\n1: " is 26 characters, leaving 29,974 for the line itself.
+    for (line_chars, should_truncate) in [(29_974, false), (29_975, true)] {
+        require_success(std::fs::write(
+            dir.path().join("a.txt"),
+            "é".repeat(line_chars),
+        ));
+        let result = read.execute(&json!({ "path": "a.txt" }), &cancel).await;
+        assert!(!result.is_error, "{}", result.result);
+        let truncated = result.result.ends_with("\n[result truncated]");
+        assert_eq!(truncated, should_truncate, "{line_chars}");
+        let expected_chars = if should_truncate { 30_019 } else { 30_000 };
+        assert_eq!(result.result.chars().count(), expected_chars);
+    }
+    // Mixed 1-4 byte characters must never be split mid-codepoint.
+    require_success(std::fs::write(
+        dir.path().join("a.txt"),
+        "a日🙂é".repeat(10_000),
+    ));
+    let result = read.execute(&json!({ "path": "a.txt" }), &cancel).await;
+    assert!(result.result.ends_with("\n[result truncated]"));
+    assert_eq!(result.result.chars().count(), 30_019);
+}
+
+#[tokio::test]
+async fn edit_file_requires_exactly_one_match() {
+    let dir = require_success(tempdir());
+    let path = dir.path().join("a.txt");
+    let edit = require_success(create_mutation_tools(dir.path())).remove(1);
+    let cancel = CancellationToken::new();
+    for (before, old, new, expected) in [
+        ("héllo 日本 wörld", "日本", "🙂", Ok("héllo 🙂 wörld")),
+        ("日本語", "日", "", Ok("本語")),
+        ("ab🙂", "🙂", "c", Ok("abc")),
+        // Matches are counted without overlap, so "aa" occurs once in "aaa".
+        ("aaa", "aa", "b", Ok("ba")),
+        ("abc", "x", "y", Err("found 0.")),
+        ("x-x", "x", "y", Err("found 2.")),
+        ("日x日x日", "日", "y", Err("found 3.")),
+    ] {
+        require_success(std::fs::write(&path, before));
+        let result = edit
+            .execute(
+                &json!({ "path": "a.txt", "old_string": old, "new_string": new }),
+                &cancel,
+            )
+            .await;
+        let after = require_success(std::fs::read_to_string(&path));
+        match expected {
+            Ok(text) => {
+                assert!(!result.is_error, "{before}: {}", result.result);
+                assert_eq!(after, text);
+            }
+            Err(count) => {
+                assert!(result.is_error);
+                assert_eq!(
+                    result.result,
+                    format!("edit_file: old_string must occur exactly once; {count}")
+                );
+                assert_eq!(after, before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_edit_applies_replacements_in_order() {
+    let dir = require_success(tempdir());
+    let path = dir.path().join("a.txt");
+    require_success(std::fs::write(&path, "one two"));
+    let multi = require_success(create_mutation_tools(dir.path())).remove(2);
+    let result = multi
+        .execute(
+            &json!({ "path": "a.txt", "edits": [
+                { "old_string": "one", "new_string": "двa" },
+                { "old_string": "двa two", "new_string": "done" }
+            ]}),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.result);
+    assert_eq!(require_success(std::fs::read_to_string(&path)), "done");
+}
+
+#[test]
+fn built_in_tool_names_match_their_definitions() {
+    let dir = require_success(tempdir());
+    let mut tools = require_success(create_read_only_tools(dir.path()));
+    tools.extend(require_success(create_mutation_tools(dir.path())));
+    tools.push(require_success(create_bash_tool(dir.path())));
+    tools.push(create_ask_user_tool(std::sync::Arc::new(
+        UnavailableQuestioner,
+    )));
+    for tool in tools {
+        assert!(matches!(tool.name(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(tool.name(), tool.definition().name);
+    }
+}

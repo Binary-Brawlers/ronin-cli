@@ -52,12 +52,11 @@ pub fn init_content(cwd: &Path, force: bool) -> Result<String, String> {
     if path.exists() && !force {
         return Err("RONIN.md already exists. Use /init --force to replace it.".into());
     }
-    let name = cwd
-        .file_name()
-        .and_then(|v| v.to_str())
-        .unwrap_or("project");
-    let content=format!("# {name}\n\n## Project instructions\n\n- Describe the architecture, commands, conventions, and safety constraints here.\n");
-    Ok(content)
+    let name = match cwd.file_name().and_then(|name| name.to_str()) {
+        Some(name) => name,
+        None => "project",
+    };
+    Ok(format!("# {name}\n\n## Project instructions\n\n- Describe the architecture, commands, conventions, and safety constraints here.\n"))
 }
 
 #[cfg(test)]
@@ -65,15 +64,32 @@ mod tests {
     use super::load_project_instructions;
     use std::fs;
 
+    fn load(workspace: &std::path::Path) -> Option<super::ProjectInstructions> {
+        match load_project_instructions(workspace) {
+            Ok(value) => value,
+            Err(error) => panic!("load: {error}"),
+        }
+    }
+
     #[test]
     fn ronin_instructions_take_precedence_over_agents() {
-        let workspace = tempfile::tempdir().unwrap();
-        fs::write(workspace.path().join("RONIN.md"), "ronin rules").unwrap();
-        fs::write(workspace.path().join("AGENTS.md"), "agent rules").unwrap();
-        let value = load_project_instructions(workspace.path())
-            .unwrap()
-            .unwrap();
-        assert_eq!(value.source, "RONIN.md");
-        assert_eq!(value.content, "ronin rules");
+        let workspace = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir: {error}"),
+        };
+        assert!(load(workspace.path()).is_none());
+        assert!(fs::write(workspace.path().join("AGENTS.md"), "agent rules").is_ok());
+        match load(workspace.path()) {
+            Some(value) => assert_eq!(value.source, "AGENTS.md"),
+            None => panic!("AGENTS.md was not loaded"),
+        }
+        assert!(fs::write(workspace.path().join("RONIN.md"), "ronin rules").is_ok());
+        match load(workspace.path()) {
+            Some(value) => {
+                assert_eq!(value.source, "RONIN.md");
+                assert_eq!(value.content, "ronin rules");
+            }
+            None => panic!("RONIN.md was not loaded"),
+        }
     }
 }

@@ -5,14 +5,14 @@
 //! render a clipped panel instead of panicking.
 
 use super::{
-    render::{credits, diff_line_style, provider_label, short_id, Screen, SPINNER},
+    is_press, next_input,
+    render::{credits, diff_line_style, provider_label, short_id, spinner, Screen},
     text::{display_width, sanitize_terminal_text, truncate_display, wrap_display},
     theme::Theme,
 };
-use crate::{client::RoninApiClient, permissions::PermissionController, storage::LocalSession};
+use crate::{client::RoninApiClient, permissions::PermissionController, storage::SessionSummary};
 use async_trait::async_trait;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Position, Rect},
     style::Modifier,
@@ -25,13 +25,9 @@ use ronin_agent_core::{
     UserQuestion, UserQuestioner,
 };
 use serde_json::Value;
-use std::{collections::HashSet, io, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-
-fn is_press(key: &KeyEvent) -> bool {
-    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-}
 
 fn is_ctrl(key: &KeyEvent, character: char) -> bool {
     key.code == KeyCode::Char(character) && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -73,7 +69,7 @@ impl PermissionAuthorizer for TuiAuthorizer {
         if let Some(decision) = self.policy.preauthorize(tool, description) {
             return decision;
         }
-        let Some(description) = description.cloned() else {
+        let Some(description) = description else {
             return false;
         };
         if self.cancel.is_cancelled() {
@@ -97,52 +93,98 @@ impl PermissionAuthorizer for TuiAuthorizer {
         match decision {
             PermissionDecision::No => false,
             PermissionDecision::Yes => true,
-            PermissionDecision::Always => self.policy.persist_grant(tool, &description).is_ok(),
+            PermissionDecision::Always => self.policy.persist_grant(tool, description).is_ok(),
         }
     }
 }
 
-/// Scroll state for one permission prompt.
+fn sanitize_in_place(text: &mut String) {
+    if let Cow::Owned(clean) = sanitize_terminal_text(text) {
+        *text = clean;
+    }
+}
+
+/// Keep pasted answers and searches on a single line.
+fn append_paste(target: &mut String, text: &str) -> bool {
+    let clean = sanitize_terminal_text(text);
+    if clean.contains('\n') {
+        target.push_str(&clean.replace('\n', " "));
+    } else {
+        target.push_str(&clean);
+    }
+    !clean.is_empty()
+}
+
+/// Scroll state and wrapped rows for one permission prompt.
 pub(crate) struct PermissionView {
-    pub(crate) description: ToolPermissionDescription,
-    preview: Vec<String>,
-    rows: usize,
+    description: ToolPermissionDescription,
+    rows: Vec<Line<'static>>,
+    width: Option<usize>,
     scroll: usize,
-    /// Preview rows visible in the last draw (the PgUp/PgDn step).
     page: usize,
 }
 
 impl PermissionView {
-    pub(crate) fn new(description: ToolPermissionDescription) -> Self {
-        let preview = match &description.preview {
-            Some(preview) => sanitize_terminal_text(preview)
-                .lines()
-                .map(str::to_string)
-                .collect(),
-            None => Vec::new(),
-        };
+    pub(crate) fn new(mut description: ToolPermissionDescription) -> Self {
+        sanitize_in_place(&mut description.summary);
+        if let Some(preview) = &mut description.preview {
+            sanitize_in_place(preview);
+        }
+        if let Some(warning) = &mut description.warning {
+            sanitize_in_place(warning);
+        }
         Self {
             description,
-            rows: 0,
-            preview,
+            rows: Vec::new(),
+            width: None,
             scroll: 0,
             page: 1,
         }
     }
 
+    /// Height and scroll only change the visible slice.
+    fn wrap_rows(&mut self, width: usize, theme: &Theme) {
+        if self.width == Some(width) {
+            return;
+        }
+        self.rows.clear();
+        if let Some(warning) = &self.description.warning {
+            self.rows.push(Line::from(Span::styled(
+                truncate_display(warning, width).into_owned(),
+                theme.error,
+            )));
+        }
+        let mut append = |text: &str, style| {
+            self.rows.extend(
+                wrap_display(text, width)
+                    .into_iter()
+                    .map(|piece| Line::from(Span::styled(piece, style))),
+            );
+        };
+        append(&self.description.summary, theme.strong);
+        if let Some(preview) = &self.description.preview {
+            for line in preview.lines() {
+                append(line, diff_line_style(line, theme));
+            }
+        }
+        self.width = Some(width);
+    }
+
     fn max_scroll(&self) -> usize {
-        self.rows.saturating_sub(self.page.max(1))
+        self.rows.len().saturating_sub(self.page)
     }
 }
 
 /// Result of one key press in a permission prompt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PermissionKey {
+    Scrolled,
     Decide(PermissionDecision),
     Cancel,
     Ignored,
 }
 
+/// Distinguishes scrolling from keys that leave the viewport unchanged.
 pub(crate) fn handle_permission_key(view: &mut PermissionView, key: KeyEvent) -> PermissionKey {
     if !is_press(&key) {
         return PermissionKey::Ignored;
@@ -150,7 +192,8 @@ pub(crate) fn handle_permission_key(view: &mut PermissionView, key: KeyEvent) ->
     if is_ctrl(&key, 'c') {
         return PermissionKey::Cancel;
     }
-    let page = view.page.max(1);
+    let previous = view.scroll;
+    let page = view.page;
     match key.code {
         KeyCode::Char('y' | 'Y') => return PermissionKey::Decide(PermissionDecision::Yes),
         KeyCode::Char('a' | 'A') => return PermissionKey::Decide(PermissionDecision::Always),
@@ -165,15 +208,32 @@ pub(crate) fn handle_permission_key(view: &mut PermissionView, key: KeyEvent) ->
         _ => {}
     }
     view.scroll = view.scroll.min(view.max_scroll());
-    PermissionKey::Ignored
+    if previous == view.scroll {
+        PermissionKey::Ignored
+    } else {
+        PermissionKey::Scrolled
+    }
 }
 
-fn bordered(title: String, style: ratatui::style::Style) -> Block<'static> {
-    Block::default()
+/// Draw the shared prompt border and reserve the last inner row for actions.
+fn panel(
+    frame: &mut Frame,
+    area: Rect,
+    title: impl Into<Cow<'static, str>>,
+    style: ratatui::style::Style,
+) -> Option<(Rect, Rect)> {
+    let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(style)
-        .title(Span::styled(title, style.add_modifier(Modifier::BOLD)))
+        .title(Span::styled(title, style.add_modifier(Modifier::BOLD)));
+    let mut body = block.inner(area);
+    frame.render_widget(block, area);
+    if body.is_empty() {
+        return None;
+    }
+    body.height -= 1;
+    Some((body, Rect::new(body.x, body.bottom(), body.width, 1)))
 }
 
 /// Scroll the full summary and preview together above the pinned action bar.
@@ -183,49 +243,16 @@ pub(crate) fn draw_permission_panel(
     view: &mut PermissionView,
     theme: &Theme,
 ) {
-    if area.width == 0 || area.height == 0 {
+    let Some((inner, footer)) = panel(frame, area, " Permission required ", theme.warning) else {
         return;
-    }
-    let block = bordered(" Permission required ".into(), theme.warning);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let width = usize::from(inner.width);
-    let mut rows = Vec::new();
-    if let Some(warning) = &view.description.warning {
-        rows.push(Line::styled(
-            truncate_display(&sanitize_terminal_text(warning), width),
-            theme.error,
-        ));
-    }
-    rows.extend(
-        wrap_display(&sanitize_terminal_text(&view.description.summary), width)
-            .into_iter()
-            .map(|piece| Line::styled(piece, theme.strong)),
-    );
-    for line in &view.preview {
-        let style = diff_line_style(line, theme);
-        rows.extend(
-            wrap_display(line, width)
-                .into_iter()
-                .map(|piece| Line::styled(piece, style)),
-        );
-    }
-    let preview_height = inner.height.saturating_sub(1);
-    view.rows = rows.len();
+    };
+    view.wrap_rows(usize::from(inner.width), theme);
+    let preview_height = inner.height;
     view.page = usize::from(preview_height).max(1);
     view.scroll = view.scroll.min(view.max_scroll());
-    let visible = rows
-        .into_iter()
-        .skip(view.scroll)
-        .take(view.page)
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(visible),
-        Rect::new(inner.x, inner.y, inner.width, preview_height),
-    );
+    for (y, line) in (inner.y..inner.y + preview_height).zip(&view.rows[view.scroll..]) {
+        frame.render_widget(line, Rect::new(inner.x, y, inner.width, 1));
+    }
     let mut actions = vec![
         Span::styled("y", theme.success.add_modifier(Modifier::BOLD)),
         Span::styled(" allow · ", theme.muted),
@@ -234,22 +261,19 @@ pub(crate) fn draw_permission_panel(
         Span::styled("n", theme.error.add_modifier(Modifier::BOLD)),
         Span::styled(" deny", theme.muted),
     ];
-    let scrollable = view.rows > usize::from(preview_height);
+    let scrollable = view.rows.len() > usize::from(preview_height);
     if scrollable {
         actions.push(Span::styled(" · ↑↓ scroll", theme.muted));
     }
     actions.push(Span::styled(" · esc cancel", theme.muted));
     if scrollable {
-        let last = (view.scroll + usize::from(preview_height)).min(view.rows);
+        let last = (view.scroll + usize::from(preview_height)).min(view.rows.len());
         actions.push(Span::styled(
-            format!("  {}–{} of {}", view.scroll + 1, last, view.rows),
+            format!("  {}–{} of {}", view.scroll + 1, last, view.rows.len()),
             theme.muted,
         ));
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(actions)),
-        Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
-    );
+    frame.render_widget(Line::from(actions), footer);
 }
 
 /// Asks for permission outside of a turn (used by `/init`). Esc, ctrl+c, and
@@ -259,25 +283,27 @@ pub(crate) async fn prompt_permission(
     description: ToolPermissionDescription,
 ) -> Result<PermissionDecision, String> {
     let mut view = PermissionView::new(description);
+    let theme = screen.theme;
+    let mut dirty = true;
     loop {
-        let theme = screen.theme;
-        let drawn = screen.draw(|frame| {
-            let area = frame.area();
-            draw_permission_panel(frame, area, &mut view, &theme);
-        });
-        if let Err(error) = drawn {
-            return Err(error);
+        if std::mem::take(&mut dirty) {
+            if let Err(error) = screen.draw(|frame| {
+                draw_permission_panel(frame, frame.area(), &mut view, &theme);
+            }) {
+                return Err(error);
+            }
         }
-        let key = match screen.events.next().await {
-            Some(Ok(Event::Key(key))) => key,
-            Some(Ok(_)) => continue,
-            Some(Err(_)) | None => return Ok(PermissionDecision::No),
+        dirty = match next_input(&mut screen.events).await {
+            Ok(Event::Resize(..)) => true,
+            Ok(Event::Key(key)) => match handle_permission_key(&mut view, key) {
+                PermissionKey::Decide(decision) => return Ok(decision),
+                PermissionKey::Cancel => return Ok(PermissionDecision::No),
+                PermissionKey::Scrolled => true,
+                PermissionKey::Ignored => false,
+            },
+            Ok(_) => false,
+            Err(_) => return Ok(PermissionDecision::No),
         };
-        match handle_permission_key(&mut view, key) {
-            PermissionKey::Decide(decision) => return Ok(decision),
-            PermissionKey::Cancel => return Ok(PermissionDecision::No),
-            PermissionKey::Ignored => {}
-        }
     }
 }
 
@@ -337,6 +363,7 @@ pub(crate) struct QuestionPrompt {
 /// Result of one key press in a question prompt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QuestionKey {
+    Ignored,
     Pending,
     Complete,
     Cancel,
@@ -345,12 +372,20 @@ pub(crate) enum QuestionKey {
 impl QuestionPrompt {
     /// Opens a prompt for `request`. A request without questions is answered
     /// with an error right away and `None` is returned.
-    pub(crate) fn open(request: QuestionRequest) -> Option<Self> {
+    pub(crate) fn open(mut request: QuestionRequest) -> Option<Self> {
         if request.questions.is_empty() {
             let _ = request
                 .response
                 .send(Err("The question request contained no questions.".into()));
             return None;
+        }
+        for question in &mut request.questions {
+            sanitize_in_place(&mut question.header);
+            sanitize_in_place(&mut question.question);
+            for option in &mut question.options {
+                sanitize_in_place(&mut option.label);
+                sanitize_in_place(&mut option.description);
+            }
         }
         let drafts = request
             .questions
@@ -366,37 +401,14 @@ impl QuestionPrompt {
         })
     }
 
-    fn question(&self) -> Option<&UserQuestion> {
-        self.request.questions.get(self.index)
-    }
-
-    fn draft(&self) -> Option<&AnswerDraft> {
-        self.drafts.get(self.index)
-    }
-
-    fn draft_mut(&mut self) -> Option<&mut AnswerDraft> {
-        self.drafts.get_mut(self.index)
+    // open rejects empty requests and only advances to existing questions.
+    fn question(&self) -> &UserQuestion {
+        &self.request.questions[self.index]
     }
 
     fn option_count(&self) -> usize {
-        match self.question() {
-            Some(question) => question.options.len() + usize::from(question.allow_other),
-            None => 0,
-        }
-    }
-
-    fn has_answer(&self) -> bool {
-        match self.draft() {
-            Some(draft) => !draft.selected.is_empty() || !draft.other.trim().is_empty(),
-            None => false,
-        }
-    }
-
-    fn other_is_empty(&self) -> bool {
-        match self.draft() {
-            Some(draft) => draft.other.trim().is_empty(),
-            None => true,
-        }
+        let question = self.question();
+        question.options.len() + usize::from(question.allow_other)
     }
 
     pub(crate) fn answers(&self) -> Vec<UserAnswer> {
@@ -417,15 +429,9 @@ impl QuestionPrompt {
             .collect()
     }
 
-    /// Appends pasted text to the free-form answer while it is being edited.
-    pub(crate) fn paste(&mut self, text: &str) {
-        if !self.editing_other {
-            return;
-        }
-        let clean = sanitize_terminal_text(text).replace('\n', " ");
-        if let Some(draft) = self.draft_mut() {
-            draft.other.push_str(&clean);
-        }
+    /// Returns whether pasting changed the free-form answer.
+    pub(crate) fn paste(&mut self, text: &str) -> bool {
+        self.editing_other && append_paste(&mut self.drafts[self.index].other, text)
     }
 
     pub(crate) fn complete(self) {
@@ -440,124 +446,105 @@ impl QuestionPrompt {
             .send(Err("The user cancelled the question.".into()));
     }
 
-    fn choose_option(&mut self, index: usize) {
-        if index >= self.option_count() {
-            return;
-        }
-        let (options_len, multi_select, option_id) = match self.question() {
-            Some(question) => (
-                question.options.len(),
-                question.multi_select,
-                question.options.get(index).map(|option| option.id.clone()),
-            ),
-            None => return,
-        };
-        self.cursor = index;
-        let Some(draft) = self.drafts.get_mut(self.index) else {
-            return;
-        };
-        if index == options_len {
-            if !multi_select {
+    fn choose_option(&mut self, index: usize) -> QuestionKey {
+        let question = &self.request.questions[self.index];
+        let draft = &mut self.drafts[self.index];
+        if let Some(option) = question.options.get(index) {
+            if question.multi_select {
+                if !draft.selected.remove(&option.id) {
+                    draft.selected.insert(option.id.clone());
+                }
+            } else {
+                if draft.selected.contains(&option.id) && draft.other.is_empty() {
+                    return self.move_cursor(index);
+                }
+                draft.selected.clear();
+                draft.selected.insert(option.id.clone());
+                draft.other.clear();
+            }
+        } else if question.allow_other && index == question.options.len() {
+            if !question.multi_select {
                 draft.selected.clear();
             }
             self.editing_other = true;
-            return;
-        }
-        let Some(option_id) = option_id else {
-            return;
-        };
-        if multi_select {
-            if !draft.selected.insert(option_id.clone()) {
-                draft.selected.remove(&option_id);
-            }
         } else {
-            draft.selected.clear();
-            draft.selected.insert(option_id);
-            draft.other.clear();
+            return QuestionKey::Ignored;
         }
+        self.cursor = index;
+        QuestionKey::Pending
+    }
+
+    fn move_cursor(&mut self, index: usize) -> QuestionKey {
+        if self.cursor == index {
+            return QuestionKey::Ignored;
+        }
+        self.cursor = index;
+        QuestionKey::Pending
     }
 }
 
+/// Reports pending only when the prompt needs a redraw.
 pub(crate) fn handle_question_key(prompt: &mut QuestionPrompt, key: KeyEvent) -> QuestionKey {
     if !is_press(&key) {
-        return QuestionKey::Pending;
+        return QuestionKey::Ignored;
     }
     if is_ctrl(&key, 'c') {
         return QuestionKey::Cancel;
     }
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
     if prompt.editing_other {
+        let draft = &mut prompt.drafts[prompt.index];
         match key.code {
-            // Esc leaves the text field; it does not abandon the whole turn.
             KeyCode::Esc => {
                 prompt.editing_other = false;
                 return QuestionKey::Pending;
             }
-            KeyCode::Enter => {
-                if prompt.other_is_empty() {
-                    return QuestionKey::Pending;
-                }
-                prompt.editing_other = false;
-            }
-            KeyCode::Backspace => {
-                if let Some(draft) = prompt.draft_mut() {
-                    draft.other.pop();
-                }
+            KeyCode::Enter if !draft.other.trim().is_empty() => prompt.editing_other = false,
+            KeyCode::Backspace if draft.other.pop().is_some() => return QuestionKey::Pending,
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                draft.other.push(character);
                 return QuestionKey::Pending;
             }
-            KeyCode::Char(character) if !ctrl && !alt => {
-                if let Some(draft) = prompt.draft_mut() {
-                    draft.other.push(character);
-                }
-                return QuestionKey::Pending;
-            }
-            _ => return QuestionKey::Pending,
+            _ => return QuestionKey::Ignored,
         }
     } else {
         match key.code {
             KeyCode::Esc => return QuestionKey::Cancel,
             KeyCode::Up | KeyCode::Char('k') => {
-                prompt.cursor = prompt.cursor.saturating_sub(1);
-                return QuestionKey::Pending;
+                return prompt.move_cursor(prompt.cursor.saturating_sub(1))
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                prompt.cursor = (prompt.cursor + 1).min(prompt.option_count().saturating_sub(1));
-                return QuestionKey::Pending;
+                return prompt
+                    .move_cursor((prompt.cursor + 1).min(prompt.option_count().saturating_sub(1)))
             }
             KeyCode::Char(character @ '1'..='9') => {
-                let index = character as usize - '1' as usize;
-                prompt.choose_option(index);
-                return QuestionKey::Pending;
+                return prompt.choose_option(character as usize - '1' as usize)
             }
-            KeyCode::Char(' ') => {
-                prompt.choose_option(prompt.cursor);
-                return QuestionKey::Pending;
-            }
+            KeyCode::Char(' ') => return prompt.choose_option(prompt.cursor),
             KeyCode::Enter => {
-                let on_other = match prompt.question() {
-                    Some(question) => {
-                        question.allow_other && prompt.cursor == question.options.len()
+                let draft = &prompt.drafts[prompt.index];
+                if draft.other.trim().is_empty() {
+                    if prompt.cursor == prompt.question().options.len()
+                        && prompt.question().allow_other
+                    {
+                        return prompt.choose_option(prompt.cursor);
                     }
-                    None => false,
-                };
-                if on_other && prompt.other_is_empty() {
-                    prompt.choose_option(prompt.cursor);
-                    return QuestionKey::Pending;
+                    if draft.selected.is_empty() {
+                        return QuestionKey::Ignored;
+                    }
                 }
             }
-            _ => return QuestionKey::Pending,
+            _ => return QuestionKey::Ignored,
         }
-    }
-    if !prompt.has_answer() {
-        return QuestionKey::Pending;
     }
     if prompt.index + 1 >= prompt.request.questions.len() {
         QuestionKey::Complete
     } else {
         prompt.index += 1;
         prompt.cursor = 0;
-        prompt.editing_other = false;
         QuestionKey::Pending
     }
 }
@@ -569,34 +556,24 @@ pub(crate) fn draw_question_panel(
     prompt: &QuestionPrompt,
     theme: &Theme,
 ) {
-    let (Some(question), Some(draft)) = (prompt.question(), prompt.draft()) else {
+    let question = prompt.question();
+    let draft = &prompt.drafts[prompt.index];
+    let title = format!(
+        " {} · {}/{} ",
+        truncate_display(&question.header, 40),
+        prompt.index + 1,
+        prompt.request.questions.len()
+    );
+    let Some((inner, footer)) = panel(frame, area, title, theme.accent) else {
         return;
     };
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let block = bordered(
-        format!(
-            " {} · {}/{} ",
-            truncate_display(&sanitize_terminal_text(&question.header), 40),
-            prompt.index + 1,
-            prompt.request.questions.len()
-        ),
-        theme.accent,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
     let width = usize::from(inner.width);
-    let header: Vec<Line<'static>> =
-        wrap_display(&sanitize_terminal_text(&question.question), width)
-            .into_iter()
-            .take(2)
-            .map(|piece| Line::from(Span::styled(piece, theme.strong)))
-            .collect();
-    let body_height = inner.height.saturating_sub(1);
+    let header: Vec<Line<'static>> = wrap_display(&question.question, width)
+        .into_iter()
+        .take(2)
+        .map(|piece| Line::from(Span::styled(piece, theme.strong)))
+        .collect();
+    let body_height = inner.height;
     let header_height = (header.len() as u16).min(body_height);
     let list_height = usize::from(body_height.saturating_sub(header_height));
     frame.render_widget(
@@ -605,77 +582,60 @@ pub(crate) fn draw_question_panel(
     );
 
     let label_width = width.saturating_sub(8);
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    let mut active_range = (0usize, 0usize);
-    for (index, option) in question.options.iter().enumerate() {
-        let active = prompt.cursor == index && !prompt.editing_other;
-        let selected = draft.selected.contains(&option.id);
-        if active {
-            active_range.0 = rows.len();
+    // Only the active option can add a description row. Keep its label
+    // visible even when the viewport is too short to show both lines.
+    let description = question
+        .options
+        .get(prompt.cursor)
+        .map(|option| option.description.as_str())
+        .filter(|text| !text.is_empty() && !prompt.editing_other);
+    let active_end = prompt.cursor + 1 + usize::from(description.is_some());
+    let offset = active_end.saturating_sub(list_height).min(prompt.cursor);
+    let mut visible = Vec::new();
+    for index in offset..prompt.option_count() {
+        if visible.len() >= list_height {
+            break;
         }
-        rows.push(Line::from(vec![
+        let active = prompt.cursor == index;
+        let (label, selected) = if let Some(option) = question.options.get(index) {
+            (
+                truncate_display(&option.label, label_width),
+                draft.selected.contains(&option.id),
+            )
+        } else {
+            let other = sanitize_terminal_text(&draft.other);
+            let filled = !other.trim().is_empty();
+            let label = if prompt.editing_other {
+                format!("Other: {other}▏")
+            } else if filled {
+                format!("Other: {other}")
+            } else {
+                "Other…".into()
+            };
+            let clipped = match truncate_display(&label, label_width) {
+                Cow::Borrowed("") => Cow::Borrowed(""),
+                Cow::Borrowed(_) => Cow::Owned(label),
+                Cow::Owned(short) => Cow::Owned(short),
+            };
+            (clipped, filled)
+        };
+        visible.push(Line::from(vec![
             Span::styled(if active { "❯ " } else { "  " }, theme.accent),
             Span::styled(
                 format!("{} {}. ", if selected { "◉" } else { "○" }, index + 1),
                 if selected { theme.success } else { theme.muted },
             ),
-            Span::styled(
-                truncate_display(&sanitize_terminal_text(&option.label), label_width),
-                if active { theme.strong } else { theme.text },
-            ),
+            Span::styled(label, if active { theme.strong } else { theme.text }),
         ]));
-        if active && !option.description.is_empty() {
-            rows.push(Line::from(Span::styled(
-                format!(
-                    "      {}",
-                    truncate_display(
-                        &sanitize_terminal_text(&option.description),
-                        width.saturating_sub(6)
-                    )
-                ),
-                theme.muted,
-            )));
-        }
-        if active {
-            active_range.1 = rows.len() - 1;
+        if active && visible.len() < list_height {
+            if let Some(text) = description {
+                visible.push(Line::from(Span::styled(
+                    format!("      {}", truncate_display(text, width.saturating_sub(6))),
+                    theme.muted,
+                )));
+            }
         }
     }
-    if question.allow_other {
-        let index = question.options.len();
-        let active = prompt.cursor == index;
-        if active {
-            active_range = (rows.len(), rows.len());
-        }
-        let other = sanitize_terminal_text(&draft.other);
-        let filled = !other.trim().is_empty();
-        let label = if prompt.editing_other {
-            format!("Other: {other}▏")
-        } else if filled {
-            format!("Other: {other}")
-        } else {
-            "Other…".into()
-        };
-        rows.push(Line::from(vec![
-            Span::styled(if active { "❯ " } else { "  " }, theme.accent),
-            Span::styled(
-                format!("{} {}. ", if filled { "◉" } else { "○" }, index + 1),
-                if filled { theme.success } else { theme.muted },
-            ),
-            Span::styled(
-                truncate_display(&label, label_width),
-                if active { theme.strong } else { theme.text },
-            ),
-        ]));
-    }
-    // Keep the active option (and its description) in view.
-    let offset = (active_range.1 + 1).saturating_sub(list_height.max(1));
-    let offset = offset.min(active_range.0);
-    let visible: Vec<Line<'static>> = rows
-        .iter()
-        .skip(offset)
-        .take(list_height)
-        .cloned()
-        .collect();
     frame.render_widget(
         Paragraph::new(visible),
         Rect::new(
@@ -694,7 +654,7 @@ pub(crate) fn draw_question_panel(
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(hint, theme.muted))),
-        Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+        footer,
     );
 }
 
@@ -715,31 +675,31 @@ pub(crate) struct ListState {
 impl ListState {
     /// Keeps the selection in range and scrolled into a `rows`-high window.
     pub(crate) fn clamp(&mut self, len: usize, rows: usize) {
-        let rows = rows.max(1);
-        self.page = rows;
-        if len == 0 {
-            self.selected = 0;
-            self.offset = 0;
-            return;
-        }
-        self.selected = self.selected.min(len - 1);
-        if self.selected < self.offset {
-            self.offset = self.selected;
-        } else if self.selected >= self.offset + rows {
-            self.offset = self.selected + 1 - rows;
-        }
-        self.offset = self.offset.min(len.saturating_sub(rows));
+        self.page = rows.max(1);
+        self.selected = self.selected.min(len.saturating_sub(1));
+        self.offset = super::scroll_offset(self.offset, self.selected, len, self.page);
     }
 
-    fn reset(&mut self) {
+    /// Even an empty edit resets a selection further down the list.
+    fn reset_after_edit(&mut self, changed: bool) -> ListKey {
+        let moved = self.selected != 0;
         self.selected = 0;
         self.offset = 0;
+        if changed {
+            ListKey::Filter
+        } else if moved {
+            ListKey::Redraw
+        } else {
+            ListKey::Ignored
+        }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ListKey {
     Ignored,
+    Redraw,
+    Filter,
     Select,
     Cancel,
     Refresh,
@@ -751,6 +711,7 @@ fn handle_list_key(state: &mut ListState, key: KeyEvent, len: usize) -> ListKey 
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let previous = state.selected;
     let last = len.saturating_sub(1);
     let page = state.page.max(1);
     match key.code {
@@ -763,61 +724,65 @@ fn handle_list_key(state: &mut ListState, key: KeyEvent, len: usize) -> ListKey 
         KeyCode::PageUp => state.selected = state.selected.saturating_sub(page),
         KeyCode::PageDown => state.selected = (state.selected + page).min(last),
         KeyCode::Backspace => {
-            state.query.pop();
-            state.reset();
+            let changed = state.query.pop().is_some();
+            return state.reset_after_edit(changed);
         }
         KeyCode::Char('u') if ctrl => {
+            let changed = !state.query.is_empty();
             state.query.clear();
-            state.reset();
+            return state.reset_after_edit(changed);
         }
         KeyCode::Char(character) if !ctrl && !alt => {
             state.query.push(character);
-            state.reset();
+            return state.reset_after_edit(true);
         }
-        _ => {}
+        _ => return ListKey::Ignored,
     }
-    ListKey::Ignored
+    if previous != state.selected {
+        ListKey::Redraw
+    } else {
+        ListKey::Ignored
+    }
 }
 
-fn matches_query(haystack: &str, query: &str) -> bool {
-    let haystack = haystack.to_lowercase();
-    query
-        .split_whitespace()
-        .all(|term| haystack.contains(&term.to_lowercase()))
-}
-
-/// Shared chrome for pickers: search line, rows, and a pinned hint line.
-/// Returns how many item rows fit.
-fn picker_rows(area: Rect) -> usize {
-    usize::from(area.height.saturating_sub(2)).max(1)
-}
-
+/// Search line, visible rows and pinned hint shared by both pickers.
 #[allow(clippy::too_many_arguments)]
-fn draw_picker_frame(
+fn draw_picker_frame<T>(
     frame: &mut Frame,
     theme: &Theme,
-    query: &str,
-    placeholder: &str,
-    counter: String,
-    rows: Vec<Line<'static>>,
-    empty_message: &str,
+    state: &mut ListState,
+    filtered: &[&T],
+    total: usize,
+    kind: &str,
     hint: &str,
+    row: impl Fn(&T, bool, usize) -> Line<'static>,
 ) {
     let area = frame.area();
+    let page = usize::from(area.height.saturating_sub(2)).max(1);
+    state.clamp(filtered.len(), page);
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let rows: Vec<_> = filtered
+        .iter()
+        .enumerate()
+        .skip(state.offset)
+        .take(page)
+        .map(|(index, item)| row(item, index == state.selected, usize::from(area.width)))
+        .collect();
+    let counter = range_counter(state, rows.len(), filtered.len(), total);
+    let query = state.query.as_str();
     let mut search = vec![Span::styled(
         "⌕ ",
         theme.accent.add_modifier(Modifier::BOLD),
     )];
     if query.is_empty() {
         search.push(Span::styled(
-            placeholder.to_string(),
+            format!("type to search {kind}"),
             theme.muted.add_modifier(Modifier::ITALIC),
         ));
     } else {
-        search.push(Span::styled(query.to_string(), theme.strong));
+        search.push(Span::styled(query, theme.strong));
     }
     search.push(Span::styled(format!("  {counter}"), theme.muted));
     frame.render_widget(
@@ -826,7 +791,7 @@ fn draw_picker_frame(
     );
     let body = if rows.is_empty() {
         vec![Line::from(Span::styled(
-            format!("  {empty_message}"),
+            format!("  no {kind} match"),
             theme.muted.add_modifier(Modifier::ITALIC),
         ))]
     } else {
@@ -872,16 +837,6 @@ fn range_counter(state: &ListState, shown: usize, filtered: usize, total: usize)
     }
 }
 
-fn model_matches(model: &ModelSummary, query: &str) -> bool {
-    matches_query(
-        &format!(
-            "{} {} {}",
-            model.model_id, model.display_name, model.category
-        ),
-        query,
-    )
-}
-
 fn model_row(
     model: &ModelSummary,
     selected: bool,
@@ -904,7 +859,7 @@ fn model_row(
             theme.info,
         ),
         Span::styled(
-            truncate_display(&sanitize_terminal_text(&model.display_name), width / 3),
+            truncate_display(&sanitize_terminal_text(&model.display_name), width / 3).into_owned(),
             name_style,
         ),
     ];
@@ -935,34 +890,16 @@ pub(crate) fn draw_model_picker(
     total: usize,
     current: &str,
 ) {
-    let area = frame.area();
-    let rows = picker_rows(area);
-    state.clamp(filtered.len(), rows);
-    let width = usize::from(area.width);
-    let lines: Vec<Line<'static>> = filtered
-        .iter()
-        .enumerate()
-        .skip(state.offset)
-        .take(rows)
-        .map(|(index, model)| model_row(model, index == state.selected, current, width, theme))
-        .collect();
-    let counter = range_counter(state, lines.len(), filtered.len(), total);
     draw_picker_frame(
         frame,
         theme,
-        &state.query,
-        "type to search models",
-        counter,
-        lines,
-        "no models match",
+        state,
+        filtered,
+        total,
+        "models",
         "  ↑↓ navigate · pgup/pgdn page · enter select · ctrl+r refresh · esc cancel",
+        |item, selected, width| model_row(item, selected, current, width, theme),
     );
-}
-
-enum Loading {
-    Done(Result<Vec<ModelSummary>, String>),
-    Tick,
-    Input(Option<Result<Event, io::Error>>),
 }
 
 /// Fetches models with a spinner. Esc, ctrl+c, or a closed input stream
@@ -973,14 +910,10 @@ async fn load_models(
     refresh: bool,
 ) -> Result<Option<Vec<ModelSummary>>, String> {
     let fetch = async {
-        let result = if refresh {
+        if refresh {
             client.refresh_models().await
         } else {
             client.models().await
-        };
-        match result {
-            Ok(models) => Ok(models),
-            Err(error) => Err(error.to_string()),
         }
     };
     tokio::pin!(fetch);
@@ -990,95 +923,109 @@ async fn load_models(
     } else {
         "Loading models…"
     };
+    let theme = screen.theme;
+    let mut dirty = true;
     loop {
-        let theme = screen.theme;
-        let spin = SPINNER[(screen.tick as usize) % SPINNER.len()];
-        let drawn = screen.draw(|frame| {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        format!("{spin} "),
-                        theme.accent.add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(label, theme.text),
-                    Span::styled("  esc cancel", theme.muted),
-                ])),
-                frame.area(),
-            );
-        });
-        if let Err(error) = drawn {
-            return Err(error);
-        }
-        let step = tokio::select! {
-            result = &mut fetch => Loading::Done(result),
-            _ = ticker.tick() => Loading::Tick,
-            input = screen.events.next() => Loading::Input(input),
-        };
-        match step {
-            Loading::Done(Ok(models)) => return Ok(Some(models)),
-            Loading::Done(Err(error)) => return Err(error),
-            Loading::Tick => screen.tick += 1,
-            Loading::Input(Some(Ok(Event::Key(key)))) => {
-                if is_press(&key) && (key.code == KeyCode::Esc || is_ctrl(&key, 'c')) {
-                    return Ok(None);
-                }
+        if std::mem::take(&mut dirty) {
+            let status = Line::from(vec![
+                spinner(screen.tick, &theme),
+                Span::styled(label, theme.text),
+                Span::styled("  esc cancel", theme.muted),
+            ]);
+            if let Err(error) = screen.draw(|frame| frame.render_widget(status, frame.area())) {
+                return Err(error);
             }
-            Loading::Input(Some(Ok(_))) => {}
-            Loading::Input(Some(Err(_)) | None) => return Ok(None),
         }
+        dirty = tokio::select! {
+            result = &mut fetch => return result.map(Some).map_err(|error| error.to_string()),
+            _ = ticker.tick() => {
+                screen.tick += 1;
+                true
+            }
+            input = next_input(&mut screen.events) => match input {
+                Ok(Event::Resize(..)) => true,
+                Ok(Event::Key(key)) if key.code == KeyCode::Esc || is_ctrl(&key, 'c') => return Ok(None),
+                Err(_) => return Ok(None),
+                _ => false,
+            },
+        };
     }
 }
 
-enum Browse {
-    Selected(String),
+enum Browse<T> {
+    Selected(T),
     Cancelled,
     Refresh,
 }
 
-async fn browse_models(
+/// Keep the filtered slice across navigation and resizes. Build lowercase
+/// search text only when the user starts searching, once per loaded list.
+async fn browse_items<'a, T>(
     screen: &mut Screen,
     state: &mut ListState,
-    models: &[ModelSummary],
-    current: &str,
-) -> Result<Browse, String> {
+    items: &'a [T],
+    can_refresh: bool,
+    search_text: impl Fn(&T) -> String,
+    draw: impl Fn(&mut Frame, &Theme, &mut ListState, &[&T]),
+) -> Result<Browse<&'a T>, String> {
+    let theme = screen.theme;
+    let mut search = None;
+    let mut filtered = Vec::with_capacity(items.len());
+    let mut query_changed = true;
+    let mut dirty = true;
     loop {
-        let filtered: Vec<&ModelSummary> = models
-            .iter()
-            .filter(|model| model_matches(model, &state.query))
-            .collect();
-        let theme = screen.theme;
-        let drawn = screen.draw(|frame| {
-            draw_model_picker(frame, &theme, state, &filtered, models.len(), current);
-        });
-        if let Err(error) = drawn {
-            return Err(error);
-        }
-        // Blocks on input only: no idle redraw ticker once models are loaded.
-        let event = match screen.events.next().await {
-            Some(Ok(event)) => event,
-            Some(Err(_)) | None => return Ok(Browse::Cancelled),
-        };
-        let key = match event {
-            Event::Key(key) => key,
-            Event::Paste(text) => {
-                state
-                    .query
-                    .push_str(&sanitize_terminal_text(&text).replace('\n', " "));
-                state.reset();
-                continue;
-            }
-            _ => continue,
-        };
-        match handle_list_key(state, key, filtered.len()) {
-            ListKey::Select => {
-                if let Some(model) = filtered.get(state.selected) {
-                    return Ok(Browse::Selected(model.model_id.clone()));
+        if query_changed {
+            filtered.clear();
+            if state.query.trim().is_empty() {
+                filtered.extend(items.iter());
+            } else {
+                let texts = search.get_or_insert_with(|| {
+                    items
+                        .iter()
+                        .map(|item| search_text(item).to_lowercase())
+                        .collect::<Vec<_>>()
+                });
+                let query = state.query.to_lowercase();
+                let terms: Vec<_> = query.split_whitespace().collect();
+                for (item, text) in items.iter().zip(texts.iter()) {
+                    if terms.iter().all(|term| text.contains(*term)) {
+                        filtered.push(item);
+                    }
                 }
             }
-            ListKey::Cancel => return Ok(Browse::Cancelled),
-            ListKey::Refresh => return Ok(Browse::Refresh),
-            ListKey::Ignored => {}
+            query_changed = false;
         }
+        if std::mem::take(&mut dirty) {
+            if let Err(error) = screen.draw(|frame| draw(frame, &theme, state, &filtered)) {
+                return Err(error);
+            }
+        }
+        let action = match next_input(&mut screen.events).await {
+            Ok(Event::Key(key)) => handle_list_key(state, key, filtered.len()),
+            Ok(Event::Paste(text)) => {
+                let changed = append_paste(&mut state.query, &text);
+                state.reset_after_edit(changed)
+            }
+            Ok(Event::Resize(..)) => ListKey::Redraw,
+            Ok(_) => ListKey::Ignored,
+            Err(_) => return Ok(Browse::Cancelled),
+        };
+        dirty = match action {
+            ListKey::Select => {
+                if let Some(&item) = filtered.get(state.selected) {
+                    return Ok(Browse::Selected(item));
+                }
+                false
+            }
+            ListKey::Cancel => return Ok(Browse::Cancelled),
+            ListKey::Refresh if can_refresh => return Ok(Browse::Refresh),
+            ListKey::Filter => {
+                query_changed = true;
+                true
+            }
+            ListKey::Redraw => true,
+            ListKey::Refresh | ListKey::Ignored => false,
+        };
     }
 }
 
@@ -1090,31 +1037,42 @@ pub(crate) async fn model_picker(
 ) -> Result<Option<String>, String> {
     let mut state = ListState::default();
     let mut refresh = false;
-    let mut first_load = true;
     loop {
-        let models = match load_models(screen, client, refresh).await {
+        let mut eligible = match load_models(screen, client, refresh).await {
             Ok(Some(models)) => models,
             Ok(None) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let eligible: Vec<ModelSummary> = models
-            .into_iter()
-            .filter(|model| model.supports_tools)
-            .collect();
+        eligible.retain(|model| model.supports_tools);
         if eligible.is_empty() {
             return Err(
                 "No tool-capable model is available. Run `ronin login` or `ronin providers setup codex|claude|opencode`."
                     .into(),
             );
         }
-        if first_load {
+        if !refresh {
             if let Some(position) = eligible.iter().position(|model| model.model_id == current) {
                 state.selected = position;
             }
-            first_load = false;
         }
-        match browse_models(screen, &mut state, &eligible, current).await {
-            Ok(Browse::Selected(model)) => return Ok(Some(model)),
+        match browse_items(
+            screen,
+            &mut state,
+            &eligible,
+            true,
+            |model| {
+                format!(
+                    "{} {} {}",
+                    model.model_id, model.display_name, model.category
+                )
+            },
+            |frame, theme, state, filtered| {
+                draw_model_picker(frame, theme, state, filtered, eligible.len(), current)
+            },
+        )
+        .await
+        {
+            Ok(Browse::Selected(model)) => return Ok(Some(model.model_id.clone())),
             Ok(Browse::Cancelled) => return Ok(None),
             Ok(Browse::Refresh) => refresh = true,
             Err(error) => return Err(error),
@@ -1122,16 +1080,8 @@ pub(crate) async fn model_picker(
     }
 }
 
-fn session_matches(session: &LocalSession, query: &str) -> bool {
-    let title = match &session.title {
-        Some(title) => title.as_str(),
-        None => "",
-    };
-    matches_query(&format!("{title} {} {}", session.model, session.id), query)
-}
-
 fn session_row(
-    session: &LocalSession,
+    session: &SessionSummary,
     selected: bool,
     current: Option<&str>,
     width: usize,
@@ -1151,7 +1101,7 @@ fn session_row(
             theme.success.add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            truncate_display(&title, (width * 2 / 5).max(8)),
+            truncate_display(&title, (width * 2 / 5).max(8)).into_owned(),
             if selected {
                 theme.accent.add_modifier(Modifier::BOLD)
             } else {
@@ -1176,45 +1126,11 @@ fn session_row(
     Line::from(spans)
 }
 
-pub(crate) fn draw_session_picker(
-    frame: &mut Frame,
-    theme: &Theme,
-    state: &mut ListState,
-    filtered: &[&LocalSession],
-    total: usize,
-    current: Option<&str>,
-) {
-    let area = frame.area();
-    let rows = picker_rows(area);
-    state.clamp(filtered.len(), rows);
-    let width = usize::from(area.width);
-    let lines: Vec<Line<'static>> = filtered
-        .iter()
-        .enumerate()
-        .skip(state.offset)
-        .take(rows)
-        .map(|(index, session)| {
-            session_row(session, index == state.selected, current, width, theme)
-        })
-        .collect();
-    let counter = range_counter(state, lines.len(), filtered.len(), total);
-    draw_picker_frame(
-        frame,
-        theme,
-        &state.query,
-        "type to search sessions",
-        counter,
-        lines,
-        "no sessions match",
-        "  ↑↓ navigate · pgup/pgdn page · enter resume · esc cancel",
-    );
-}
-
 /// Searchable picker over `sessions`; returns the chosen session ID or
 /// `Ok(None)` when cancelled (esc, ctrl+c, or end of input).
 pub(crate) async fn session_picker(
     screen: &mut Screen,
-    sessions: &[LocalSession],
+    sessions: &[SessionSummary],
     current: Option<&str>,
 ) -> Result<Option<String>, String> {
     let mut state = ListState::default();
@@ -1224,50 +1140,36 @@ pub(crate) async fn session_picker(
     {
         state.selected = position;
     }
-    loop {
-        let filtered: Vec<&LocalSession> = sessions
-            .iter()
-            .filter(|session| session_matches(session, &state.query))
-            .collect();
-        let theme = screen.theme;
-        let drawn = screen.draw(|frame| {
-            draw_session_picker(
+    match browse_items(
+        screen,
+        &mut state,
+        sessions,
+        false,
+        |session| {
+            let title = match &session.title {
+                Some(title) => title.as_str(),
+                None => "",
+            };
+            format!("{title} {} {}", session.model, session.id)
+        },
+        |frame, theme, state, filtered| {
+            draw_picker_frame(
                 frame,
-                &theme,
-                &mut state,
-                &filtered,
+                theme,
+                state,
+                filtered,
                 sessions.len(),
-                current,
-            );
-        });
-        if let Err(error) = drawn {
-            return Err(error);
-        }
-        let event = match screen.events.next().await {
-            Some(Ok(event)) => event,
-            Some(Err(_)) | None => return Ok(None),
-        };
-        let key = match event {
-            Event::Key(key) => key,
-            Event::Paste(text) => {
-                state
-                    .query
-                    .push_str(&sanitize_terminal_text(&text).replace('\n', " "));
-                state.reset();
-                continue;
-            }
-            _ => continue,
-        };
-        match handle_list_key(&mut state, key, filtered.len()) {
-            ListKey::Select => {
-                if let Some(session) = filtered.get(state.selected) {
-                    return Ok(Some(session.id.clone()));
-                }
-            }
-            ListKey::Cancel => return Ok(None),
-            // Session lists are local; there is nothing to refresh.
-            ListKey::Refresh | ListKey::Ignored => {}
-        }
+                "sessions",
+                "  ↑↓ navigate · pgup/pgdn page · enter resume · esc cancel",
+                |item, selected, width| session_row(item, selected, current, width, theme),
+            )
+        },
+    )
+    .await
+    {
+        Ok(Browse::Selected(session)) => Ok(Some(session.id.clone())),
+        Ok(Browse::Cancelled | Browse::Refresh) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -1473,7 +1375,7 @@ mod tests {
         assert!(first.contains("+line 0"));
         assert_eq!(
             handle_permission_key(&mut view, key(KeyCode::PageDown)),
-            PermissionKey::Ignored
+            PermissionKey::Scrolled
         );
         let scrolled = render(&mut terminal, &mut view);
         assert!(!scrolled.contains("+line 0 "));
@@ -1489,6 +1391,66 @@ mod tests {
             handle_permission_key(&mut view, key(KeyCode::Esc)),
             PermissionKey::Cancel
         );
+    }
+
+    #[test]
+    fn permission_rows_are_reused_on_scroll_and_rewrapped_on_resize() {
+        let theme = theme();
+        let mut view = PermissionView::new(ToolPermissionDescription {
+            summary: "abcdefgh".into(),
+            preview: Some("+1234567".into()),
+            persistence_key: "edit_file".into(),
+            warning: None,
+        });
+        view.wrap_rows(4, &theme);
+        assert_eq!(view.rows.len(), 4);
+        // A fresh wrap would discard this marker even if the allocator reused the buffer.
+        view.rows[0].style = theme.warning;
+        assert_eq!(
+            handle_permission_key(&mut view, key(KeyCode::Up)),
+            PermissionKey::Ignored
+        );
+        assert_eq!(
+            handle_permission_key(&mut view, key(KeyCode::Down)),
+            PermissionKey::Scrolled
+        );
+        view.wrap_rows(4, &theme);
+        assert_eq!(view.rows[0].style, theme.warning);
+        view.wrap_rows(8, &theme);
+        assert_eq!(view.rows.len(), 2);
+    }
+
+    #[test]
+    fn unchanged_inputs_do_not_request_redraws() {
+        let mut question = prompt(false, true);
+        for code in [
+            KeyCode::Up,
+            KeyCode::Enter,
+            KeyCode::Char('9'),
+            KeyCode::F(1),
+        ] {
+            assert_eq!(
+                handle_question_key(&mut question, key(code)),
+                QuestionKey::Ignored
+            );
+        }
+        assert_eq!(
+            handle_question_key(&mut question, key(KeyCode::Char('1'))),
+            QuestionKey::Pending
+        );
+        assert_eq!(
+            handle_question_key(&mut question, key(KeyCode::Char('1'))),
+            QuestionKey::Ignored
+        );
+        let mut list = ListState::default();
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Backspace,
+            KeyCode::F(1),
+        ] {
+            assert_eq!(handle_list_key(&mut list, key(code), 1), ListKey::Ignored);
+        }
     }
 
     #[test]

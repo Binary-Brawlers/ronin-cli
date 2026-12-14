@@ -23,7 +23,6 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
     Frame, Terminal, TerminalOptions, Viewport,
 };
 use ronin_agent_core::{
@@ -43,7 +42,7 @@ pub(crate) type Term = Terminal<CrosstermBackend<io::Stdout>>;
 /// Height of the inline live area: room for a six-line composer, the slash
 /// menu, and scrollable modals while staying an inline viewport.
 pub(crate) const LIVE_ROWS: u16 = 14;
-pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
 const VERBS: [&str; 10] = [
     "Thinking",
     "Honing",
@@ -143,7 +142,7 @@ impl Screen {
 
     /// Inserts finished lines into scrollback above the live area. Failures
     /// are remembered and reported by the next [`Screen::draw`].
-    pub(crate) fn commit(&mut self, lines: Vec<Line<'static>>) {
+    pub(crate) fn commit(&mut self, lines: Vec<Line<'_>>) {
         if lines.is_empty() || self.failure.is_some() {
             return;
         }
@@ -256,7 +255,7 @@ fn parse_git_head(head: &str) -> Option<String> {
             Some(branch) => branch,
             None => reference,
         };
-        return Some(sanitize_terminal_text(branch));
+        return Some(sanitize_terminal_text(branch).into_owned());
     }
     if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
         return Some(head.chars().take(7).collect());
@@ -307,23 +306,30 @@ pub(crate) fn note(screen: &mut Screen, text: &str, tone: Tone) {
 
 pub(crate) fn note_with(screen: &mut Screen, bullet: &str, text: &str, tone: Tone) {
     let style = screen.theme.tone(tone);
-    let width = screen.width();
-    let bullet_width = display_width(bullet);
+    commit_prefixed(screen, &format!("  {bullet}"), text, style, style);
+}
+
+pub(crate) fn commit_user_prompt(screen: &mut Screen, prompt: &str) {
+    let theme = screen.theme;
+    commit_prefixed(
+        screen,
+        "❯ ",
+        prompt,
+        theme.success.add_modifier(Modifier::BOLD),
+        theme.strong,
+    );
+}
+
+/// Use one hanging indent for prompts and transcript notes.
+fn commit_prefixed(screen: &mut Screen, prefix: &str, text: &str, marker: Style, body: Style) {
+    let indent = " ".repeat(display_width(prefix));
+    let width = screen.width().saturating_sub(indent.len());
     let mut lines = vec![Line::default()];
-    let clean = sanitize_terminal_text(text);
-    for (index, piece) in wrap_display(&clean, width.saturating_sub(2 + bullet_width))
-        .into_iter()
-        .enumerate()
-    {
-        let head = if index == 0 {
-            bullet.to_string()
-        } else {
-            " ".repeat(bullet_width)
-        };
+    for piece in wrap_display(&sanitize_terminal_text(text), width) {
+        let head = if lines.len() == 1 { prefix } else { &indent };
         lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(head, style),
-            Span::styled(piece, style),
+            Span::styled(head, marker),
+            Span::styled(piece, body),
         ]));
     }
     screen.commit(lines);
@@ -344,6 +350,9 @@ pub(crate) fn banner(screen: &mut Screen, info: &BannerInfo<'_>) {
     let width = screen.width();
     let value_width = width.saturating_sub(14);
     let label = |text: &str| Span::styled(format!("  {text:<11}"), theme.muted);
+    let model = sanitize_terminal_text(info.model);
+    let cwd = info.cwd.to_string_lossy();
+    let workspace_path = sanitize_terminal_text(&cwd);
     let mut lines = vec![
         Line::default(),
         Line::from(vec![
@@ -354,10 +363,7 @@ pub(crate) fn banner(screen: &mut Screen, info: &BannerInfo<'_>) {
         Line::from(vec![
             label("model"),
             Span::styled(
-                truncate_display(
-                    &sanitize_terminal_text(info.model),
-                    value_width.saturating_sub(12),
-                ),
+                truncate_display(&model, value_width.saturating_sub(12)),
                 theme.text,
             ),
             Span::styled(format!("  [{}]", provider_label(info.model)), theme.info),
@@ -366,10 +372,7 @@ pub(crate) fn banner(screen: &mut Screen, info: &BannerInfo<'_>) {
     let mut workspace = vec![
         label("workspace"),
         Span::styled(
-            truncate_display(
-                &sanitize_terminal_text(&info.cwd.display().to_string()),
-                value_width.saturating_sub(20),
-            ),
+            truncate_display(&workspace_path, value_width.saturating_sub(20)),
             theme.text,
         ),
     ];
@@ -442,7 +445,7 @@ pub(crate) fn commit_help(screen: &mut Screen) {
     for (command, help) in rows {
         lines.push(Line::from(vec![
             Span::styled(format!("  {command:<17}"), theme.accent),
-            Span::styled(help.to_string(), theme.text),
+            Span::styled(help, theme.text),
         ]));
     }
     screen.commit(lines);
@@ -471,28 +474,6 @@ pub(crate) fn commit_change_diff(screen: &mut Screen, diff: &str) {
     screen.commit(lines);
 }
 
-pub(crate) fn commit_user_prompt(screen: &mut Screen, prompt: &str) {
-    let theme = screen.theme;
-    let width = screen.width();
-    let mut lines = vec![Line::default()];
-    let clean = sanitize_terminal_text(prompt);
-    for (index, piece) in wrap_display(&clean, width.saturating_sub(2))
-        .into_iter()
-        .enumerate()
-    {
-        let head = if index == 0 { "❯ " } else { "  " };
-        lines.push(Line::from(vec![
-            Span::styled(head, theme.success.add_modifier(Modifier::BOLD)),
-            Span::styled(piece, theme.strong),
-        ]));
-    }
-    screen.commit(lines);
-}
-
-// ---------------------------------------------------------------------------
-// Tool cards
-// ---------------------------------------------------------------------------
-
 /// Semantic label for a tool name, covering Ronin's built-in tools and the
 /// differently named tools reported by native harnesses.
 pub(crate) fn tool_label(name: &str) -> String {
@@ -511,7 +492,7 @@ pub(crate) fn tool_label(name: &str) -> String {
     } else if has(&["web", "fetch", "url"]) {
         "Web"
     } else {
-        return sanitize_terminal_text(name);
+        return sanitize_terminal_text(name).into_owned();
     };
     label.to_string()
 }
@@ -549,7 +530,7 @@ fn tool_args_summary(args: &str) -> String {
         .to_string()
 }
 
-fn commit_tool_start(screen: &mut Screen, name: &str, args: &str) {
+fn commit_tool_start(screen: &mut Screen, name: &str, args: &str) -> String {
     let theme = screen.theme;
     let label = tool_label(name);
     let style = tool_style(&label, &theme);
@@ -558,11 +539,12 @@ fn commit_tool_start(screen: &mut Screen, name: &str, args: &str) {
         Line::default(),
         Line::from(vec![
             Span::styled("● ", style),
-            Span::styled(label.clone(), style.add_modifier(Modifier::BOLD)),
+            Span::styled(label.as_str(), style.add_modifier(Modifier::BOLD)),
             Span::raw("  "),
             Span::styled(truncate_display(&tool_args_summary(args), room), theme.text),
         ]),
     ]);
+    format!("Running {label}")
 }
 
 /// Inline diff summary shown under an edit tool card.
@@ -595,7 +577,7 @@ pub(crate) fn diff_preview(
         }
         if preview.lines.len() < max_lines {
             preview.lines.push(Line::from(Span::styled(
-                truncate_display(line, width),
+                truncate_display(line, width).into_owned(),
                 diff_line_style(line, theme),
             )));
         }
@@ -648,13 +630,13 @@ fn commit_tool_end(
         return;
     }
     let output = sanitize_terminal_text(result);
-    let all: Vec<&str> = output
+    let mut all = output
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .collect();
+        .peekable();
     let style = if is_error { theme.error } else { theme.muted };
     let room = width.saturating_sub(18);
-    if all.is_empty() {
+    if all.peek().is_none() {
         let mut spans = vec![Span::styled("  ⎿  ", theme.muted)];
         if is_error {
             spans.push(Span::styled(
@@ -667,7 +649,7 @@ fn commit_tool_end(
         spans.push(Span::styled(format!(" · {duration}"), theme.muted));
         lines.push(Line::from(spans));
     }
-    for (index, text) in all.iter().take(3).enumerate() {
+    for (index, text) in all.by_ref().take(3).enumerate() {
         let head = if index == 0 { "  ⎿  " } else { "     " };
         let mut spans = vec![Span::styled(head, theme.muted)];
         if index == 0 && is_error {
@@ -679,9 +661,10 @@ fn commit_tool_end(
         }
         lines.push(Line::from(spans));
     }
-    if all.len() > 3 {
+    let remaining = all.count();
+    if remaining > 0 {
         lines.push(Line::from(Span::styled(
-            format!("     … +{} lines", all.len() - 3),
+            format!("     … +{remaining} lines"),
             theme.muted.add_modifier(Modifier::ITALIC),
         )));
     }
@@ -694,11 +677,11 @@ fn commit_source(screen: &mut Screen, source: &SourceCitation) {
     let url = sanitize_terminal_text(&source.url);
     let title = sanitize_terminal_text(&source.title);
     let label = if title.trim().is_empty() {
-        url.clone()
+        &url
     } else {
-        title
+        &title
     };
-    let label = truncate_display(&label, width / 2);
+    let label = truncate_display(label, width / 2);
     let url_room = width.saturating_sub(display_width(&label));
     screen.commit(vec![Line::from(vec![
         Span::styled("  ↗ ", theme.info),
@@ -717,9 +700,9 @@ fn commit_source(screen: &mut Screen, source: &SourceCitation) {
 /// Live state of one agent turn.
 pub(crate) struct TurnView {
     pub(crate) started: Instant,
-    pub(crate) pending: String,
+    pending: Tail,
     pub(crate) segment_open: bool,
-    pub(crate) reasoning: String,
+    reasoning: Tail,
     pub(crate) round: u32,
     pub(crate) total_micro: u64,
     pub(crate) context_percent: Option<f64>,
@@ -736,9 +719,9 @@ impl TurnView {
     pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
-            pending: String::new(),
+            pending: Tail::default(),
             segment_open: false,
-            reasoning: String::new(),
+            reasoning: Tail::default(),
             round: 1,
             total_micro: 0,
             context_percent: None,
@@ -757,53 +740,34 @@ fn commit_answer_line(screen: &mut Screen, view: &mut TurnView, text: &str) {
         return;
     }
     let theme = screen.theme;
-    let rendered = view
+    let mut lines = view
         .markdown
         .push_line(text, screen.width().saturating_sub(2), &theme);
-    let mut lines = Vec::new();
-    if !view.segment_open {
-        lines.push(Line::default());
-    }
-    for (index, line) in rendered.into_iter().enumerate() {
+    for (index, line) in lines.iter_mut().enumerate() {
         let head = if !view.segment_open && index == 0 {
             Span::styled("● ", theme.strong)
         } else {
             Span::raw("  ")
         };
-        let mut spans = vec![head];
-        spans.extend(line.spans);
-        lines.push(Line::from(spans));
+        line.spans.insert(0, head);
+    }
+    if !view.segment_open {
+        lines.insert(0, Line::default());
     }
     view.segment_open = true;
     screen.commit(lines);
 }
 
-/// Commits every complete streamed line; with `all`, the partial tail too.
-pub(crate) fn flush_answer(screen: &mut Screen, view: &mut TurnView, all: bool) {
-    while let Some(position) = view.pending.find('\n') {
-        let line: String = view.pending.drain(..=position).collect();
-        commit_answer_line(screen, view, line.trim_end_matches('\n'));
-    }
-    if all && !view.pending.is_empty() {
-        let line = std::mem::take(&mut view.pending);
-        commit_answer_line(screen, view, &line);
-    }
-}
-
 /// Flushes the answer and closes any open code block before other output.
 pub(crate) fn close_segment(screen: &mut Screen, view: &mut TurnView) {
-    flush_answer(screen, view, true);
-    let theme = screen.theme;
-    let closing: Vec<Line<'static>> = view
-        .markdown
-        .finish(&theme)
-        .into_iter()
-        .map(|line| {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(line.spans);
-            Line::from(spans)
-        })
-        .collect();
+    if !view.pending.text.is_empty() {
+        let pending = std::mem::take(&mut view.pending);
+        commit_answer_line(screen, view, &pending.text);
+    }
+    let mut closing = view.markdown.finish(&screen.theme);
+    for line in &mut closing {
+        line.spans.insert(0, Span::raw("  "));
+    }
     screen.commit(closing);
     view.segment_open = false;
 }
@@ -841,27 +805,38 @@ pub(crate) fn handle_run_event(screen: &mut Screen, view: &mut TurnView, event: 
 fn handle_agent_event(screen: &mut Screen, view: &mut TurnView, event: AgentLoopEvent) {
     match event {
         AgentLoopEvent::Delta(text) => {
-            view.pending.push_str(&text);
-            flush_answer(screen, view, false);
+            // Only the incoming chunk can contain newlines.
+            let mut rest = text.as_str();
+            while let Some((part, next)) = rest.split_once('\n') {
+                if view.pending.text.is_empty() {
+                    commit_answer_line(screen, view, part);
+                } else {
+                    let mut line = std::mem::take(&mut view.pending);
+                    line.text.push_str(part);
+                    commit_answer_line(screen, view, &line.text);
+                }
+                rest = next;
+            }
+            view.pending.append(rest);
         }
         AgentLoopEvent::Reasoning(text) => {
-            view.reasoning.push_str(&text);
-            let excess = view.reasoning.len().saturating_sub(2000);
-            if excess > 0 {
-                let mut cut = excess;
-                while cut < view.reasoning.len() && !view.reasoning.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                view.reasoning.drain(..cut);
+            view.reasoning.append(&text);
+            let reasoning = &mut view.reasoning.text;
+            let mut cut = reasoning.len().saturating_sub(2000);
+            while !reasoning.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if cut != 0 {
+                reasoning.drain(..cut);
+                view.reasoning.has_content = !reasoning.trim().is_empty();
             }
         }
         AgentLoopEvent::RoundStart(round) => view.round = round + 1,
-        AgentLoopEvent::GenerationStart(_, _) => view.reasoning.clear(),
+        AgentLoopEvent::GenerationStart(_, _) => view.reasoning = Tail::default(),
         AgentLoopEvent::ToolStart(name, args, call_id) => {
             close_segment(screen, view);
-            commit_tool_start(screen, &name, &args);
+            view.running_tool = Some(commit_tool_start(screen, &name, &args));
             view.tool_started.insert(call_id, Instant::now());
-            view.running_tool = Some(tool_label(&name));
         }
         AgentLoopEvent::ToolEnd(_, result, is_error, call_id, reported_ms, metadata) => {
             view.running_tool = None;
@@ -886,6 +861,13 @@ fn handle_agent_event(screen: &mut Screen, view: &mut TurnView, event: AgentLoop
     }
 }
 
+fn context_suffix(percent: Option<f64>) -> String {
+    match percent {
+        Some(value) => format!(" · {:.0}% context", value * 100.0),
+        None => String::new(),
+    }
+}
+
 pub(crate) fn commit_turn_stats(screen: &mut Screen, view: &TurnView, session: &LocalSession) {
     let theme = screen.theme;
     let stop = match session.stop_reason.as_ref() {
@@ -897,10 +879,7 @@ pub(crate) fn commit_turn_stats(screen: &mut Screen, view: &TurnView, session: &
         Some(AgentStopReason::Stopped) => "interrupted",
     };
     let ok = matches!(session.stop_reason, Some(AgentStopReason::Complete) | None);
-    let context = match view.context_percent.or(session.context_percent) {
-        Some(percent) => format!(" · {:.0}% context", percent * 100.0),
-        None => String::new(),
-    };
+    let context = context_suffix(view.context_percent.or(session.context_percent));
     let line = Line::from(vec![
         Span::styled(
             format!("  {} ", if ok { "✔" } else { "◼" }),
@@ -951,45 +930,34 @@ pub(crate) fn commit_turn_summary(
 // Live area
 // ---------------------------------------------------------------------------
 
-/// Facts shown on the composer's status line.
-pub(crate) struct StatusInfo {
-    pub(crate) model: String,
-    pub(crate) branch: Option<String>,
-    pub(crate) session_id: Option<String>,
-    pub(crate) cost_micro: u64,
-    pub(crate) context_percent: Option<f64>,
-}
-
-/// `◆ model (provider) · branch · session · cost · [meter]`.
-pub(crate) fn status_line(info: &StatusInfo, theme: &Theme) -> Line<'static> {
-    let separator = || Span::styled(" · ", theme.muted);
+/// The composer reuses this line until the next command or turn.
+pub(crate) fn status_line<'a>(
+    model: &'a str,
+    branch: Option<&str>,
+    session: Option<&LocalSession>,
+    theme: &Theme,
+) -> Line<'a> {
+    let muted = |text| Span::styled(text, theme.muted);
     let mut spans = vec![
         Span::styled("◆ ", theme.accent),
-        Span::styled(sanitize_terminal_text(&info.model), theme.text),
-        Span::styled(format!(" ({})", provider_label(&info.model)), theme.muted),
+        Span::styled(sanitize_terminal_text(model), theme.text),
+        muted(format!(" ({})", provider_label(model))),
     ];
-    if let Some(branch) = &info.branch {
-        spans.push(separator());
-        spans.push(Span::styled(format!("⎇ {branch}"), theme.muted));
+    if let Some(branch) = branch {
+        spans.push(muted(format!(" · ⎇ {branch}")));
     }
-    spans.push(separator());
-    spans.push(Span::styled(
-        match &info.session_id {
-            Some(id) => format!("session {}", short_id(id)),
-            None => "new session".into(),
-        },
-        theme.muted,
-    ));
-    if info.session_id.is_some() {
-        spans.push(separator());
-        spans.push(Span::styled(
-            format!("{} cr", credits(info.cost_micro)),
-            theme.muted,
-        ));
-    }
-    if let Some(percent) = info.context_percent {
-        spans.push(separator());
-        spans.extend(context_meter(percent, theme));
+    if let Some(session) = session {
+        spans.push(muted(format!(
+            " · session {} · {} cr",
+            short_id(&session.id),
+            credits(session.cost_micro)
+        )));
+        if let Some(percent) = session.context_percent {
+            spans.push(Span::styled(" · ", theme.muted));
+            spans.extend(context_meter(percent, theme));
+        }
+    } else {
+        spans.push(Span::styled(" · new session", theme.muted));
     }
     Line::from(spans)
 }
@@ -1003,41 +971,34 @@ pub(crate) fn mode_pill(mode: PermissionMode, theme: &Theme) -> Span<'static> {
     )
 }
 
-fn shimmer(text: &str, tick: u64, theme: &Theme) -> Vec<Span<'static>> {
-    let wave = [theme.text, theme.strong, theme.text, theme.muted];
-    let shift = (tick / 2) as usize;
-    text.graphemes(true)
-        .enumerate()
-        .map(|(index, grapheme)| {
-            let phase = (shift + wave.len() * 4096 - index % 4096) % wave.len();
-            Span::styled(
-                grapheme.to_string(),
-                wave[phase].add_modifier(Modifier::BOLD),
-            )
-        })
-        .collect()
+/// The model loader and running turn use the same animation.
+pub(super) fn spinner(tick: u64, theme: &Theme) -> Span<'static> {
+    let spin = SPINNER[tick as usize % SPINNER.len()];
+    Span::styled(spin, theme.accent.add_modifier(Modifier::BOLD))
 }
 
-fn running_status(theme: &Theme, tick: u64, view: &TurnView) -> Line<'static> {
-    let spin = SPINNER[(tick as usize) % SPINNER.len()];
-    let verb = if view.stopping {
-        "Stopping".to_string()
+fn running_status<'a>(theme: &Theme, tick: u64, view: &'a TurnView) -> Line<'a> {
+    let (prefix, verb) = if view.stopping {
+        ("", "Stopping")
     } else if view.compacting.is_some() {
-        "Compacting context".to_string()
+        ("", "Compacting context")
     } else if let Some(tool) = &view.running_tool {
-        format!("Running {tool}")
+        ("Running ", tool.as_str())
     } else {
-        VERBS[((tick / 28) as usize) % VERBS.len()].to_string()
+        ("", VERBS[((tick / 28) as usize) % VERBS.len()])
     };
-    let mut spans = vec![Span::styled(
-        format!("{spin} "),
-        theme.accent.add_modifier(Modifier::BOLD),
-    )];
-    spans.extend(shimmer(&format!("{verb}…"), tick, theme));
-    let context = match view.context_percent {
-        Some(percent) => format!(" · {:.0}% context", percent * 100.0),
-        None => String::new(),
-    };
+    let mut spans = Vec::with_capacity(prefix.len() + verb.len() + 3);
+    spans.push(spinner(tick, theme));
+    let wave = [theme.text, theme.strong, theme.text, theme.muted];
+    let graphemes = prefix.graphemes(true).chain(verb.graphemes(true));
+    for (index, grapheme) in graphemes.chain(["…"]).enumerate() {
+        let phase = (tick as usize / 2).wrapping_sub(index) % wave.len();
+        spans.push(Span::styled(
+            grapheme,
+            wave[phase].add_modifier(Modifier::BOLD),
+        ));
+    }
+    let context = context_suffix(view.context_percent);
     spans.push(Span::styled(
         format!(
             " ({}s · round {} · {} credits{context} · esc to interrupt)",
@@ -1050,27 +1011,68 @@ fn running_status(theme: &Theme, tick: u64, view: &TurnView) -> Line<'static> {
     Line::from(spans)
 }
 
-fn tail_lines(view: &TurnView, theme: &Theme, width: usize, max: usize) -> Vec<Line<'static>> {
-    let (text, style) = if !view.pending.trim().is_empty() {
-        (sanitize_terminal_text(&view.pending), theme.text)
-    } else if !view.reasoning.trim().is_empty() {
-        (
-            sanitize_terminal_text(&view.reasoning),
-            theme.muted.add_modifier(Modifier::ITALIC),
-        )
-    } else {
-        return Vec::new();
-    };
-    let wrapped: Vec<String> = text
-        .lines()
-        .flat_map(|line| wrap_display(line, width.saturating_sub(2)))
-        .collect();
-    let skip = wrapped.len().saturating_sub(max);
-    wrapped
-        .into_iter()
-        .skip(skip)
-        .map(|piece| Line::from(vec![Span::raw("  "), Span::styled(piece, style)]))
-        .collect()
+/// Retain the raw answer for Markdown, but wrap only a viewport of live text.
+#[derive(Default)]
+struct Tail {
+    text: String,
+    size: Option<(usize, usize)>,
+    rows: Vec<Line<'static>>,
+    has_escapes: bool,
+    has_content: bool,
+}
+
+impl Tail {
+    fn append(&mut self, chunk: &str) {
+        if !chunk.is_empty() {
+            self.has_content |= !chunk.trim().is_empty();
+            self.has_escapes |= chunk.contains([
+                '\x1b', '\u{90}', '\u{98}', '\u{9b}', '\u{9d}', '\u{9e}', '\u{9f}',
+            ]);
+            self.text.push_str(chunk);
+            self.size = None;
+        }
+    }
+
+    fn lines(&mut self, width: usize, max: usize, style: Style) -> &[Line<'static>] {
+        if self.size == Some((width, max)) {
+            return &self.rows;
+        }
+        self.size = Some((width, max));
+        self.rows.clear();
+        // An OSC or DCS can span the cut. Strip it before slicing.
+        let clean;
+        let text = if self.has_escapes {
+            clean = sanitize_terminal_text(&self.text);
+            clean.as_ref()
+        } else {
+            &self.text
+        };
+        let room = width.max(1);
+        // Bound the reverse newline search too. Leave room for multibyte
+        // characters and word breaks, aligning long ASCII runs to whole rows.
+        let budget = room * (max + 2) * 4;
+        let start = text.len().saturating_sub(budget) / room * room;
+        let mut suffix = text;
+        if start > 0 {
+            if let Some((i, _)) = text.grapheme_indices(true).rev().find(|(i, _)| *i <= start) {
+                suffix = &text[i..];
+            }
+        }
+        for line in suffix.lines().rev().take(max) {
+            let wrapped = wrap_display(&sanitize_terminal_text(line), room);
+            for piece in wrapped.into_iter().rev().take(max - self.rows.len()) {
+                self.rows.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(piece, style),
+                ]));
+            }
+            if self.rows.len() == max {
+                break;
+            }
+        }
+        self.rows.reverse();
+        &self.rows
+    }
 }
 
 /// Draws the live area while a turn runs: a modal when one is open,
@@ -1079,7 +1081,7 @@ pub(crate) fn draw_running(
     frame: &mut Frame,
     theme: &Theme,
     tick: u64,
-    view: &TurnView,
+    view: &mut TurnView,
     permission: Option<&mut PermissionView>,
     question: Option<&QuestionPrompt>,
 ) {
@@ -1087,21 +1089,10 @@ pub(crate) fn draw_running(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let panel = Rect {
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    let footer = Rect {
-        y: area.y.saturating_add(panel.height),
-        height: 1,
-        ..area
-    };
-    let waiting = |text: &'static str| {
-        Paragraph::new(Line::from(Span::styled(
-            text,
-            theme.muted.add_modifier(Modifier::ITALIC),
-        )))
-    };
+    let panel = Rect::new(area.x, area.y, area.width, area.height - 1);
+    let footer = Rect::new(area.x, panel.bottom(), area.width, 1);
+    let waiting =
+        |text: &'static str| Span::styled(text, theme.muted.add_modifier(Modifier::ITALIC));
     if let Some(prompt) = question {
         draw_question_panel(frame, panel, prompt, theme);
         frame.render_widget(waiting("  awaiting your answer…"), footer);
@@ -1116,38 +1107,49 @@ pub(crate) fn draw_running(
         }
         return;
     }
-    let tail = tail_lines(
-        view,
-        theme,
-        usize::from(area.width),
-        usize::from(area.height.saturating_sub(2)),
-    );
-    let tail_height = match u16::try_from(tail.len()) {
-        Ok(height) => height.min(area.height.saturating_sub(1)),
-        Err(_) => area.height.saturating_sub(1),
+    let width = usize::from(area.width.saturating_sub(2));
+    let max = usize::from(area.height.saturating_sub(2));
+    let tail = if view.pending.has_content {
+        view.pending.lines(width, max, theme.text)
+    } else if view.reasoning.has_content {
+        view.reasoning
+            .lines(width, max, theme.muted.add_modifier(Modifier::ITALIC))
+    } else {
+        &[]
     };
-    if tail_height > 0 {
-        frame.render_widget(
-            Paragraph::new(tail),
-            Rect {
-                height: tail_height,
-                ..area
-            },
-        );
+    // The cache holds at most area.height - 2 rows.
+    let tail_height = tail.len() as u16;
+    for (row, line) in tail.iter().enumerate() {
+        frame.render_widget(line, Rect::new(area.x, area.y + row as u16, area.width, 1));
     }
     frame.render_widget(
-        Paragraph::new(running_status(theme, tick, view)),
-        Rect {
-            y: area.y.saturating_add(tail_height),
-            height: 1,
-            ..area
-        },
+        running_status(theme, tick, view),
+        Rect::new(area.x, area.y + tail_height, area.width, 1),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_reuses_rows_and_handles_long_lines_resize_and_escape_sequences() {
+        let mut tail = Tail::default();
+        let style = Style::default();
+        tail.append(&"abcd".repeat(5000));
+        tail.append("z");
+        assert_eq!(tail.lines(4, 2, style)[1].to_string(), "  z");
+        tail.rows[0] = Line::raw("cached");
+        assert_eq!(tail.lines(4, 2, style)[0].to_string(), "cached");
+        assert_eq!(tail.lines(4, 1, style)[0].to_string(), "  z");
+        tail.append("x");
+        assert_eq!(tail.lines(4, 1, style)[0].to_string(), "  zx");
+        assert_eq!(tail.lines(2, 2, style)[0].to_string(), "  cd");
+        tail.append("\n日\x1b]0;");
+        tail.append(&"hidden".repeat(500));
+        tail.append("\x07本");
+        assert_eq!(tail.lines(4, 1, style)[0].to_string(), "  日本");
+    }
 
     #[test]
     fn reads_branch_names_and_detached_heads() {

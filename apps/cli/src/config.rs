@@ -85,33 +85,99 @@ mod tests {
 
     #[test]
     fn manual_alias_preserves_default_config_compatibility() {
-        assert_eq!(
-            serde_json::from_str::<PermissionMode>("\"manual\"").unwrap(),
-            PermissionMode::Default
-        );
-        assert_eq!(
-            serde_json::from_str::<PermissionMode>("\"default\"").unwrap(),
-            PermissionMode::Default
-        );
+        for raw in ["\"manual\"", "\"default\""] {
+            match serde_json::from_str::<PermissionMode>(raw) {
+                Ok(mode) => assert_eq!(mode, PermissionMode::Default),
+                Err(error) => panic!("{raw}: {error}"),
+            }
+        }
     }
 
     #[test]
     fn desktop_defaults_preserve_comments_and_unknown_keys() {
-        let home = tempfile::tempdir().unwrap();
-        fs::create_dir_all(home.path().join(".ronin")).unwrap();
-        fs::write(
+        let home = temp_dir();
+        assert!(fs::create_dir_all(home.path().join(".ronin")).is_ok());
+        assert!(fs::write(
             home.path().join(".ronin/config.toml"),
             "# keep me\nunknown_future_key = \"value\"\n",
         )
-        .unwrap();
-        update_global_defaults(home.path(), "openai/gpt-5", PermissionMode::Plan, 12.5).unwrap();
-        let raw = fs::read_to_string(home.path().join(".ronin/config.toml")).unwrap();
+        .is_ok());
+        if let Err(error) =
+            update_global_defaults(home.path(), "openai/gpt-5", PermissionMode::Plan, 12.5)
+        {
+            panic!("update: {error}");
+        }
+        let raw = match fs::read_to_string(home.path().join(".ronin/config.toml")) {
+            Ok(raw) => raw,
+            Err(error) => panic!("read: {error}"),
+        };
         assert!(raw.contains("# keep me"));
         assert!(raw.contains("unknown_future_key"));
-        let loaded = load_config(home.path(), home.path()).unwrap();
+        let loaded = match load_config(home.path(), home.path()) {
+            Ok(config) => config,
+            Err(error) => panic!("load: {error}"),
+        };
         assert_eq!(loaded.default_model.as_deref(), Some("openai/gpt-5"));
         assert_eq!(loaded.permission_mode, PermissionMode::Plan);
         assert_eq!(loaded.max_credits, Some(12.5));
+    }
+
+    #[test]
+    fn file_layers_ignore_unknown_keys_and_project_overrides_global() {
+        let home = temp_dir();
+        let cwd = temp_dir();
+        assert!(fs::create_dir_all(home.path().join(".ronin")).is_ok());
+        assert!(fs::write(
+            home.path().join(".ronin/config.toml"),
+            "unknown_future_key = 1\ndefault_model = \"global\"\nmax_rounds = 7\nmax_credits = 3\n\n[future_table]\nnested = true\n",
+        )
+        .is_ok());
+        assert!(fs::write(
+            cwd.path().join("ronin.toml"),
+            "default_model = \"project\"\nallowed_commands = [\"cargo test\"]\n",
+        )
+        .is_ok());
+        let config = match load_config(cwd.path(), home.path()) {
+            Ok(config) => config,
+            Err(error) => panic!("load: {error}"),
+        };
+        assert_eq!(config.default_model.as_deref(), Some("project"));
+        assert_eq!(config.max_rounds, 7);
+        // Integer budgets are accepted as floats, as before.
+        assert_eq!(config.max_credits, Some(3.0));
+        assert_eq!(config.allowed_commands, ["cargo test"]);
+        // Untouched keys keep their defaults.
+        assert!(config.web_search);
+        assert_eq!(config.api_url, RoninConfig::default().api_url);
+
+        // A wrongly-typed known key is reported against its file.
+        assert!(fs::write(cwd.path().join("ronin.toml"), "max_rounds = \"many\"\n").is_ok());
+        match load_config(cwd.path(), home.path()) {
+            Err(ConfigError::Toml(path, _)) => assert!(path.ends_with("ronin.toml")),
+            other => panic!("expected a TOML error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn environment_overrides_files_and_validates_values() {
+        let config = match load_with_env(
+            &[
+                ("RONIN_PERMISSION_MODE", "manual"),
+                ("RONIN_WEB_SEARCH", "off"),
+                ("RONIN_DENIED_COMMANDS", " rm , ,git push "),
+                ("RONIN_MODEL", ""),
+            ],
+            None,
+        ) {
+            Ok(config) => config,
+            Err(error) => panic!("load: {error}"),
+        };
+        assert_eq!(config.permission_mode, PermissionMode::Default);
+        assert!(!config.web_search);
+        assert_eq!(config.denied_commands, ["rm", "git push"]);
+        assert_eq!(config.default_model, None);
+        assert!(load_with_env(&[("RONIN_PERMISSION_MODE", "bogus")], None).is_err());
+        assert!(load_with_env(&[("RONIN_WEB_SEARCH", "maybe")], None).is_err());
     }
 
     fn temp_dir() -> tempfile::TempDir {
@@ -276,109 +342,147 @@ pub fn load_config_with_overrides(
     load_config_from(cwd, home, api_url_override, |key| env::var(key).ok())
 }
 
+/// One config file layer holding only the keys that file sets. Unknown keys
+/// are ignored so older Ronin versions keep reading newer config files.
+#[derive(Debug, Default, Deserialize)]
+struct PartialConfig {
+    api_url: Option<String>,
+    default_model: Option<String>,
+    internal_model: Option<String>,
+    permission_mode: Option<PermissionMode>,
+    allowed_tools: Option<Vec<String>>,
+    denied_tools: Option<Vec<String>>,
+    allowed_commands: Option<Vec<String>>,
+    denied_commands: Option<Vec<String>>,
+    web_search: Option<bool>,
+    max_credits: Option<f64>,
+    max_rounds: Option<u32>,
+    theme: Option<ThemeMode>,
+}
+
+impl PartialConfig {
+    /// Overwrites every field of `config` that this layer sets.
+    fn apply_to(self, config: &mut RoninConfig) {
+        if let Some(api_url) = self.api_url {
+            config.api_url = api_url;
+        }
+        if self.default_model.is_some() {
+            config.default_model = self.default_model;
+        }
+        if self.internal_model.is_some() {
+            config.internal_model = self.internal_model;
+        }
+        if let Some(mode) = self.permission_mode {
+            config.permission_mode = mode;
+        }
+        if let Some(tools) = self.allowed_tools {
+            config.allowed_tools = tools;
+        }
+        if let Some(tools) = self.denied_tools {
+            config.denied_tools = tools;
+        }
+        if let Some(commands) = self.allowed_commands {
+            config.allowed_commands = commands;
+        }
+        if let Some(commands) = self.denied_commands {
+            config.denied_commands = commands;
+        }
+        if let Some(enabled) = self.web_search {
+            config.web_search = enabled;
+        }
+        if self.max_credits.is_some() {
+            config.max_credits = self.max_credits;
+        }
+        if let Some(rounds) = self.max_rounds {
+            config.max_rounds = rounds;
+        }
+        if let Some(theme) = self.theme {
+            config.theme = theme;
+        }
+    }
+}
+
 fn load_config_from(
     cwd: &Path,
     home: &Path,
     api_url_override: Option<&str>,
     read_env: impl Fn(&str) -> Option<String>,
 ) -> Result<RoninConfig, ConfigError> {
-    let mut value = match toml::Value::try_from(RoninConfig::default()) {
-        Ok(value) => value,
-        Err(error) => return Err(ConfigError::Invalid(error.to_string())),
-    };
-    if let Err(error) = merge_file(&mut value, &home.join(".ronin/config.toml")) {
-        return Err(error);
+    let mut config = RoninConfig::default();
+    for path in [home.join(".ronin/config.toml"), cwd.join("ronin.toml")] {
+        match read_layer(&path) {
+            Ok(Some(layer)) => layer.apply_to(&mut config),
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
     }
-    if let Err(error) = merge_file(&mut value, &cwd.join("ronin.toml")) {
-        return Err(error);
+    // Empty environment variables are treated as unset.
+    let read_env = |key: &str| read_env(key).filter(|value| !value.is_empty());
+    if let Some(url) = read_env("RONIN_API_URL") {
+        config.api_url = url;
     }
-    let Some(table) = value.as_table_mut() else {
-        return Err(ConfigError::Invalid("config root must be a table".into()));
-    };
-    for (env_key, key) in [
-        ("RONIN_API_URL", "api_url"),
-        ("RONIN_MODEL", "default_model"),
-        ("RONIN_INTERNAL_MODEL", "internal_model"),
-        ("RONIN_PERMISSION_MODE", "permission_mode"),
-    ] {
-        if let Some(v) = read_env(env_key) {
-            if !v.is_empty() {
-                table.insert(key.into(), toml::Value::String(v));
-            }
+    if let Some(model) = read_env("RONIN_MODEL") {
+        config.default_model = Some(model);
+    }
+    if let Some(model) = read_env("RONIN_INTERNAL_MODEL") {
+        config.internal_model = Some(model);
+    }
+    if let Some(mode) = read_env("RONIN_PERMISSION_MODE") {
+        // Deserializing through TOML accepts the same spellings (and gives the
+        // same errors) as a mode written in a config file.
+        match toml::Value::String(mode).try_into::<PermissionMode>() {
+            Ok(mode) => config.permission_mode = mode,
+            Err(error) => return Err(ConfigError::Invalid(error.to_string())),
         }
     }
     if let Some(value) = read_env("RONIN_WEB_SEARCH") {
-        if !value.is_empty() {
-            let enabled = match value.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" => false,
-                _ => {
-                    return Err(ConfigError::Invalid(
-                        "web_search: expected true or false".into(),
-                    ))
-                }
-            };
-            table.insert("web_search".into(), toml::Value::Boolean(enabled));
-        }
+        config.web_search = match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "web_search: expected true or false".into(),
+                ))
+            }
+        };
     }
-    for (env_key, key) in [
-        ("RONIN_ALLOWED_TOOLS", "allowed_tools"),
-        ("RONIN_DENIED_TOOLS", "denied_tools"),
-        ("RONIN_ALLOWED_COMMANDS", "allowed_commands"),
-        ("RONIN_DENIED_COMMANDS", "denied_commands"),
-    ] {
-        if let Some(v) = read_env(env_key) {
-            if !v.is_empty() {
-                table.insert(
-                    key.into(),
-                    toml::Value::Array(
-                        v.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| toml::Value::String(s.into()))
-                            .collect(),
-                    ),
-                );
+    if let Some(value) = read_env("RONIN_ALLOWED_TOOLS") {
+        config.allowed_tools = split_list(&value);
+    }
+    if let Some(value) = read_env("RONIN_DENIED_TOOLS") {
+        config.denied_tools = split_list(&value);
+    }
+    if let Some(value) = read_env("RONIN_ALLOWED_COMMANDS") {
+        config.allowed_commands = split_list(&value);
+    }
+    if let Some(value) = read_env("RONIN_DENIED_COMMANDS") {
+        config.denied_commands = split_list(&value);
+    }
+    if let Some(value) = read_env("RONIN_MAX_CREDITS") {
+        match value.trim().parse::<f64>() {
+            Ok(credits) => config.max_credits = Some(credits),
+            Err(_) => {
+                return Err(ConfigError::Invalid(
+                    "max_credits: expected a number".into(),
+                ))
             }
         }
     }
-    if let Some(v) = read_env("RONIN_MAX_CREDITS") {
-        if !v.is_empty() {
-            match v.trim().parse::<f64>() {
-                Ok(credits) => {
-                    table.insert("max_credits".into(), toml::Value::Float(credits));
-                }
-                Err(_) => {
-                    return Err(ConfigError::Invalid(
-                        "max_credits: expected a number".into(),
-                    ))
-                }
-            }
-        }
-    }
-    if let Some(v) = read_env("RONIN_MAX_ROUNDS") {
-        if !v.is_empty() {
-            match v.trim().parse::<u32>() {
-                Ok(rounds) => {
-                    table.insert("max_rounds".into(), toml::Value::Integer(i64::from(rounds)));
-                }
-                Err(_) => {
-                    return Err(ConfigError::Invalid(
-                        "max_rounds: expected a whole number".into(),
-                    ))
-                }
+    if let Some(value) = read_env("RONIN_MAX_ROUNDS") {
+        match value.trim().parse::<u32>() {
+            Ok(rounds) => config.max_rounds = rounds,
+            Err(_) => {
+                return Err(ConfigError::Invalid(
+                    "max_rounds: expected a whole number".into(),
+                ))
             }
         }
     }
     if let Some(url) = api_url_override {
         if !url.is_empty() {
-            table.insert("api_url".into(), toml::Value::String(url.into()));
+            config.api_url = url.into();
         }
     }
-    let config: RoninConfig = match value.try_into() {
-        Ok(config) => config,
-        Err(error) => return Err(ConfigError::Invalid(error.to_string())),
-    };
     if !(config.api_url.starts_with("http://") || config.api_url.starts_with("https://")) {
         return Err(ConfigError::Invalid(
             "api_url: expected an HTTP(S) URL".into(),
@@ -401,6 +505,28 @@ fn load_config_from(
     Ok(config)
 }
 
+/// Splits a comma-separated environment list, dropping blank entries.
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Reads one config file layer; a missing file is not an error.
+fn read_layer(path: &Path) -> Result<Option<PartialConfig>, ConfigError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ConfigError::Toml(path.into(), error.to_string())),
+    };
+    match toml::from_str::<PartialConfig>(&raw) {
+        Ok(layer) => Ok(Some(layer)),
+        Err(error) => Err(ConfigError::Toml(path.into(), error.to_string())),
+    }
+}
+
 pub fn update_global_defaults(
     home: &Path,
     model: &str,
@@ -414,15 +540,20 @@ pub fn update_global_defaults(
     {
         return Err(ConfigError::Invalid("desktop defaults are invalid".into()));
     }
-    let path = home.join(".ronin/config.toml");
+    let dir = home.join(".ronin");
+    let path = dir.join("config.toml");
+    let file_error =
+        |error: &dyn std::fmt::Display| ConfigError::Toml(path.clone(), error.to_string());
     let raw = match fs::read_to_string(&path) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(ConfigError::Toml(path, error.to_string())),
+        Err(error) => return Err(file_error(&error)),
     };
-    let mut document = raw
-        .parse::<DocumentMut>()
-        .map_err(|error| ConfigError::Toml(path.clone(), error.to_string()))?;
+    // DocumentMut keeps the user's comments, formatting, and unknown keys.
+    let mut document = match raw.parse::<DocumentMut>() {
+        Ok(document) => document,
+        Err(error) => return Err(file_error(&error)),
+    };
     document["default_model"] = value(model);
     document["permission_mode"] = value(match permission_mode {
         PermissionMode::Default => "default",
@@ -432,30 +563,18 @@ pub fn update_global_defaults(
         PermissionMode::Yolo => "default",
     });
     document["max_credits"] = value(max_credits);
-    fs::create_dir_all(path.parent().expect("config has a parent"))
-        .map_err(|error| ConfigError::Toml(path.clone(), error.to_string()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().expect("config has a parent"))
-        .map_err(|error| ConfigError::Toml(path.clone(), error.to_string()))?;
-    temp.write_all(document.to_string().as_bytes())
-        .map_err(|error| ConfigError::Toml(path.clone(), error.to_string()))?;
-    temp.persist(&path)
-        .map_err(|error| ConfigError::Toml(path, error.error.to_string()))?;
-    Ok(())
-}
-fn merge_file(base: &mut toml::Value, path: &Path) -> Result<(), ConfigError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(ConfigError::Toml(path.into(), e.to_string())),
+    if let Err(error) = fs::create_dir_all(&dir) {
+        return Err(file_error(&error));
+    }
+    let mut temp = match tempfile::NamedTempFile::new_in(&dir) {
+        Ok(temp) => temp,
+        Err(error) => return Err(file_error(&error)),
     };
-    let next: toml::Value =
-        toml::from_str(&raw).map_err(|e| ConfigError::Toml(path.into(), e.to_string()))?;
-    let b = base.as_table_mut().unwrap();
-    for (k, v) in next
-        .as_table()
-        .ok_or_else(|| ConfigError::Toml(path.into(), "root must be a table".into()))?
-    {
-        b.insert(k.clone(), v.clone());
+    if let Err(error) = temp.write_all(document.to_string().as_bytes()) {
+        return Err(file_error(&error));
+    }
+    if let Err(error) = temp.persist(&path) {
+        return Err(file_error(&error.error));
     }
     Ok(())
 }

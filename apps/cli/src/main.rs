@@ -20,7 +20,7 @@ use ronin_runtime::{
     run::{run_prompt, RunEvent, RunOutcome, RunRequest},
     storage::{
         load_credentials_for, save_credentials_for, user_home_dir, Credentials, LocalSession,
-        SessionScanEntry, SessionState, SessionStore,
+        SessionScanEntry, SessionState, SessionStore, SessionSummary,
     },
     terminal::TerminalPermissionAuthorizer,
     tui,
@@ -280,13 +280,14 @@ async fn run() -> Result<(), String> {
     if matches!(&cli.command, Some(Commands::Update)) {
         return run_update().await;
     }
+    let home = user_home_dir();
     if cli.command.is_none()
         && cli.prompt.is_none()
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && io::stderr().is_terminal()
     {
-        match offer_startup_update().await {
+        match offer_startup_update(&home).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => return Err(error),
@@ -296,7 +297,6 @@ async fn run() -> Result<(), String> {
         Ok(cwd) => cwd,
         Err(error) => return Err(error.to_string()),
     };
-    let home = user_home_dir();
     if cli.continue_session && cli.resume.is_some() {
         return Err("Use either --continue or --resume, not both.".into());
     }
@@ -304,23 +304,14 @@ async fn run() -> Result<(), String> {
         Ok(config) => config,
         Err(error) => return Err(error.to_string()),
     };
-    let web_search = config.web_search && !cli.no_web_search;
-    let ronin_credentials = load_credentials_for(&home, &config.api_url);
-    let ronin_authenticated = ronin_credentials.access_token.is_some()
-        || ronin_credentials.refresh_token.is_some()
-        || ronin_credentials.dev_user_id.is_some();
-    let manager = Arc::new(CredentialManager::new(&config.api_url, &home));
     let permission_mode =
         resolve_permission_mode(config.permission_mode, cli.dangerously_skip_permissions);
-    let harnesses = Arc::new(HarnessRegistry::new(&home, &cwd, permission_mode));
-    let client = RoninApiClient::new(&config.api_url, manager.clone())
-        .with_harnesses(harnesses.clone())
-        .with_hosted_enabled(ronin_authenticated);
     match cli.command {
         Some(Commands::Login { dev_user }) => {
             return login(&home, &config, dev_user, paint).await;
         }
         Some(Commands::Logout) => {
+            let manager = CredentialManager::new(&config.api_url, &home);
             return match manager.logout().await {
                 Ok(()) => {
                     println!("{}", paint.green("Logged out."));
@@ -337,15 +328,6 @@ async fn run() -> Result<(), String> {
                 Err(error) => Err(error.to_string()),
             };
         }
-        Some(Commands::Doctor) => {
-            return doctor(&client, &harnesses, &config, ronin_authenticated, paint).await;
-        }
-        Some(Commands::Providers { command }) => {
-            return providers(&harnesses, command, paint).await;
-        }
-        Some(Commands::Models { tools_only }) => {
-            return list_models(&client, &config, tools_only, paint).await;
-        }
         Some(Commands::Sessions { all, json, command }) => {
             let store = SessionStore::new(&home);
             if let Some(command) = command {
@@ -357,7 +339,26 @@ async fn run() -> Result<(), String> {
             return permissions(&cwd, &home, &config, command, paint);
         }
         Some(Commands::Update) => return run_update().await,
-        None => {}
+        Some(Commands::Providers { .. } | Commands::Doctor | Commands::Models { .. }) | None => {}
+    }
+    let harnesses = Arc::new(HarnessRegistry::new(&home, &cwd, permission_mode));
+    if let Some(Commands::Providers { command }) = cli.command {
+        return providers(&harnesses, command, paint).await;
+    }
+    let web_search = config.web_search && !cli.no_web_search;
+    let ronin_credentials = load_credentials_for(&home, &config.api_url);
+    let ronin_authenticated = ronin_credentials.access_token.is_some()
+        || ronin_credentials.refresh_token.is_some()
+        || ronin_credentials.dev_user_id.is_some();
+    let manager = Arc::new(CredentialManager::new(&config.api_url, &home));
+    let client = RoninApiClient::new(&config.api_url, manager)
+        .with_harnesses(harnesses.clone())
+        .with_hosted_enabled(ronin_authenticated);
+    if let Some(Commands::Doctor) = cli.command {
+        return doctor(&client, &harnesses, &config, ronin_authenticated, paint).await;
+    }
+    if let Some(Commands::Models { tools_only }) = cli.command {
+        return list_models(&client, &config, tools_only, paint).await;
     }
     let store = Arc::new(SessionStore::new(&home));
     let session = match resolve_session(
@@ -818,16 +819,9 @@ fn list_sessions(
     json: bool,
     paint: Paint,
 ) -> Result<(), String> {
-    let list = store.list((!all).then_some(cwd));
+    let list = store.list_summaries((!all).then_some(cwd));
     if json {
-        let summaries = list.iter().map(session_json).collect::<Vec<_>>();
-        return match serde_json::to_string(&summaries) {
-            Ok(text) => {
-                println!("{text}");
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        };
+        return print_sessions_json(&list);
     }
     if list.is_empty() {
         println!(
@@ -945,8 +939,9 @@ fn permissions(
     Ok(())
 }
 
-async fn offer_startup_update() -> Result<bool, String> {
-    let check = match tokio::time::timeout(Duration::from_secs(3), update::check()).await {
+async fn offer_startup_update(home: &Path) -> Result<bool, String> {
+    let cached = update::check_cached(home, Duration::from_secs(24 * 60 * 60));
+    let check = match tokio::time::timeout(Duration::from_secs(3), cached).await {
         Ok(Ok(check)) => check,
         // Startup checks are best-effort. Offline and rate-limited users should
         // still reach Ronin without an update warning or delay beyond the cap.
@@ -1197,13 +1192,9 @@ fn handle_session_command(
             Err(error) => return Err(error.to_string()),
         },
         SessionCommands::Trash { all, json } => {
-            let sessions = store.list_trash((!all).then_some(cwd));
+            let sessions = store.list_trash_summaries((!all).then_some(cwd));
             if json {
-                let summaries = sessions.iter().map(session_json).collect::<Vec<_>>();
-                match serde_json::to_string(&summaries) {
-                    Ok(text) => println!("{text}"),
-                    Err(error) => return Err(error.to_string()),
-                }
+                return print_sessions_json(&sessions);
             } else if sessions.is_empty() {
                 println!(
                     "Session trash is empty{}.",
@@ -1260,7 +1251,18 @@ fn handle_session_command(
     Ok(())
 }
 
-fn session_json(session: &LocalSession) -> serde_json::Value {
+fn print_sessions_json(sessions: &[SessionSummary]) -> Result<(), String> {
+    let summaries = sessions.iter().map(session_json).collect::<Vec<_>>();
+    match serde_json::to_string(&summaries) {
+        Ok(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn session_json(session: &SessionSummary) -> serde_json::Value {
     serde_json::json!({
         "id": session.id,
         "title": session.title,

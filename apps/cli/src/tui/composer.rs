@@ -6,13 +6,12 @@
 //! placed by terminal display width.
 
 use super::{
-    render::{mode_pill, status_line, Screen, StatusInfo},
+    render::{mode_pill, Screen},
     text::{display_width, sanitize_terminal_text, truncate_display},
     theme::Theme,
 };
 use crate::config::PermissionMode;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Position, Rect},
     style::Modifier,
@@ -49,18 +48,11 @@ const CLEARED_FLASH: &str = "input cleared — ctrl+z to undo, ctrl+c again to q
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ComposerAction {
     Continue,
+    Ignored,
     Submit(String),
     Exit,
     CycleMode,
     Flash(String),
-}
-
-/// One on-screen row of the draft: a byte range of one logical line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VisualRow {
-    line: usize,
-    start: usize,
-    end: usize,
 }
 
 /// Prompt draft, cursor, prompt history, and slash-menu state.
@@ -107,40 +99,26 @@ impl Composer {
     }
 
     fn line(&self) -> &str {
-        match self.lines.get(self.row) {
-            Some(line) => line,
-            None => "",
-        }
-    }
-
-    /// Re-establishes the cursor invariants after any structural change.
-    fn clamp_cursor(&mut self) {
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        self.row = self.row.min(self.lines.len() - 1);
-        self.col = snap_to_boundary(self.line(), self.col);
+        &self.lines[self.row]
     }
 
     fn set_text(&mut self, text: &str) {
-        self.lines = text.split('\n').map(str::to_string).collect();
-        self.row = self.lines.len().saturating_sub(1);
-        self.col = usize::MAX;
-        self.clamp_cursor();
+        // split always yields at least one line, even for an empty draft.
+        self.lines = text.split('\n').map(String::from).collect();
+        self.row = self.lines.len() - 1;
+        self.col = self.line().len();
     }
 
     fn clear(&mut self) {
-        self.lines = vec![String::new()];
-        self.row = 0;
-        self.col = 0;
+        self.set_text("");
         self.scroll = 0;
-        self.history_index = None;
-        self.menu_selected = 0;
-        self.menu_dismissed = false;
+        self.edited();
     }
 
     /// Any edit leaves history browsing and re-opens the slash menu.
     fn edited(&mut self) {
+        // A splice can join graphemes on either side of the edit.
+        self.col = snap_to_boundary(self.line(), self.col);
         self.history_index = None;
         self.menu_dismissed = false;
         self.menu_selected = 0;
@@ -151,222 +129,119 @@ impl Composer {
         if text.is_empty() {
             return;
         }
-        self.clamp_cursor();
-        let current = self.line().to_string();
-        let (before, after) = match (current.get(..self.col), current.get(self.col..)) {
-            (Some(before), Some(after)) => (before.to_string(), after.to_string()),
-            _ => (current.clone(), String::new()),
-        };
-        let mut parts = text.split('\n');
-        let first = match parts.next() {
-            Some(part) => part,
-            None => "",
-        };
-        let rest: Vec<&str> = parts.collect();
-        match rest.split_last() {
-            None => {
-                let column = before.len() + first.len();
-                if let Some(line) = self.lines.get_mut(self.row) {
-                    *line = format!("{before}{first}{after}");
-                }
-                self.col = column;
-            }
-            Some((last, middle)) => {
-                let mut replacement = vec![format!("{before}{first}")];
-                replacement.extend(middle.iter().map(|part| part.to_string()));
-                replacement.push(format!("{last}{after}"));
-                let added = replacement.len() - 1;
-                self.lines.splice(self.row..=self.row, replacement);
-                self.row += added;
-                self.col = last.len();
-            }
+        let line = &mut self.lines[self.row];
+        if let Some((first, rest)) = text.split_once('\n') {
+            let suffix = line.split_off(self.col);
+            line.push_str(first);
+            let next = self.row + 1;
+            let previous_len = self.lines.len();
+            self.lines
+                .splice(next..next, rest.split('\n').map(String::from));
+            self.row += self.lines.len() - previous_len;
+            let last = &mut self.lines[self.row];
+            self.col = last.len();
+            last.push_str(&suffix);
+        } else {
+            line.insert_str(self.col, text);
+            self.col += text.len();
         }
-        self.clamp_cursor();
         self.edited();
     }
 
     /// Inserts pasted text, keeping real newlines (`\r\n`/`\r` become `\n`)
     /// and dropping escape sequences and control characters.
-    pub(crate) fn handle_paste(&mut self, text: &str) {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.insert_str(&sanitize_terminal_text(&normalized));
-    }
-
-    fn delete_back(&mut self) {
-        self.clamp_cursor();
-        if self.col > 0 {
-            let start = prev_boundary(self.line(), self.col);
-            self.remove_range(start, self.col);
-            self.col = start;
-        } else if self.row > 0 {
-            let current = self.lines.remove(self.row);
-            self.row -= 1;
-            if let Some(previous) = self.lines.get_mut(self.row) {
-                self.col = previous.len();
-                previous.push_str(&current);
-            }
+    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
         } else {
-            return;
-        }
-        self.edited();
+            text
+        };
+        let clean = sanitize_terminal_text(text);
+        self.insert_str(&clean);
+        !clean.is_empty()
     }
 
-    fn delete_forward(&mut self) {
-        self.clamp_cursor();
-        let length = self.line().len();
-        if self.col < length {
-            let end = next_boundary(self.line(), self.col);
-            self.remove_range(self.col, end);
-        } else if self.row + 1 < self.lines.len() {
-            let next = self.lines.remove(self.row + 1);
-            if let Some(line) = self.lines.get_mut(self.row) {
-                line.push_str(&next);
-            }
-        } else {
-            return;
-        }
-        self.edited();
-    }
-
-    fn delete_word_back(&mut self) {
-        self.clamp_cursor();
-        if self.col == 0 {
-            self.delete_back();
-            return;
-        }
-        let start = word_left_index(self.line(), self.col);
-        self.remove_range(start, self.col);
-        self.col = start;
-        self.edited();
-    }
-
-    fn kill_to_start(&mut self) {
-        self.clamp_cursor();
-        if self.col == 0 {
-            return;
-        }
-        self.remove_range(0, self.col);
-        self.col = 0;
-        self.edited();
-    }
-
-    fn kill_to_end(&mut self) {
-        self.clamp_cursor();
-        if self.col >= self.line().len() {
-            self.delete_forward();
-            return;
-        }
-        let end = self.line().len();
-        self.remove_range(self.col, end);
-        self.edited();
-    }
-
-    fn remove_range(&mut self, start: usize, end: usize) {
-        if let Some(line) = self.lines.get_mut(self.row) {
-            if start < end
-                && end <= line.len()
-                && line.is_char_boundary(start)
-                && line.is_char_boundary(end)
-            {
-                line.replace_range(start..end, "");
-            }
-        }
-    }
-
-    fn move_left(&mut self) {
+    fn move_left(&mut self, by_word: bool) {
         if self.col > 0 {
-            self.col = prev_boundary(self.line(), self.col);
+            self.col = if by_word {
+                word_left_index(self.line(), self.col)
+            } else {
+                prev_boundary(self.line(), self.col)
+            };
         } else if self.row > 0 {
             self.row -= 1;
             self.col = self.line().len();
         }
     }
 
-    fn move_right(&mut self) {
+    fn move_right(&mut self, by_word: bool) {
         if self.col < self.line().len() {
-            self.col = next_boundary(self.line(), self.col);
+            self.col = if by_word {
+                word_right_index(self.line(), self.col)
+            } else {
+                next_boundary(self.line(), self.col)
+            };
         } else if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = 0;
         }
     }
 
-    fn word_left(&mut self) {
-        if self.col == 0 {
-            self.move_left();
+    /// Both deletion directions can join adjacent logical lines.
+    fn delete_back(&mut self, by_word: bool) {
+        let (row, end) = (self.row, self.col);
+        self.move_left(by_word);
+        if self.row != row {
+            self.delete_forward(false);
+        } else if self.col < end {
+            self.lines[row].replace_range(self.col..end, "");
+            self.edited();
+        }
+    }
+
+    fn delete_forward(&mut self, to_end: bool) {
+        if self.col < self.line().len() {
+            let end = if to_end {
+                self.line().len()
+            } else {
+                next_boundary(self.line(), self.col)
+            };
+            self.lines[self.row].replace_range(self.col..end, "");
+        } else if self.row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.row + 1);
+            self.lines[self.row].push_str(&next);
         } else {
-            self.col = word_left_index(self.line(), self.col);
-        }
-    }
-
-    fn word_right(&mut self) {
-        if self.col >= self.line().len() {
-            self.move_right();
-        } else {
-            self.col = word_right_index(self.line(), self.col);
-        }
-    }
-
-    /// Moves to the line above, keeping the visual column. Returns false on
-    /// the first line so the caller can fall through to history.
-    fn move_up(&mut self) -> bool {
-        if self.row == 0 {
-            return false;
-        }
-        let column = self.cursor_column();
-        self.row -= 1;
-        self.col = column_to_offset(self.line(), column);
-        true
-    }
-
-    fn move_down(&mut self) -> bool {
-        if self.row + 1 >= self.lines.len() {
-            return false;
-        }
-        let column = self.cursor_column();
-        self.row += 1;
-        self.col = column_to_offset(self.line(), column);
-        true
-    }
-
-    fn cursor_column(&self) -> usize {
-        match self.line().get(..self.col) {
-            Some(prefix) => display_width(prefix),
-            None => 0,
-        }
-    }
-
-    fn history_prev(&mut self) {
-        if self.history.is_empty() {
             return;
         }
-        let next = match self.history_index {
-            None => {
+        self.edited();
+    }
+
+    /// Preserve the display column within a draft, then browse history at its edges.
+    fn move_vertical(&mut self, up: bool) {
+        if (up && self.row > 0) || (!up && self.row + 1 < self.lines.len()) {
+            let column = display_width(&self.line()[..self.col]);
+            self.row = if up { self.row - 1 } else { self.row + 1 };
+            self.col = column_to_offset(self.line(), column);
+            return;
+        }
+        let next = match (up, self.history_index) {
+            (true, None) if !self.history.is_empty() => {
                 self.stashed_draft = self.text();
                 self.history.len() - 1
             }
-            Some(index) => index.saturating_sub(1),
+            (true, Some(index)) => index.saturating_sub(1),
+            (false, Some(index)) => index + 1,
+            (_, None) => return,
         };
         if let Some(entry) = self.history.get(next).cloned() {
             self.set_text(&entry);
             self.history_index = Some(next);
-        }
-    }
-
-    fn history_next(&mut self) {
-        let Some(index) = self.history_index else {
-            return;
-        };
-        match self.history.get(index + 1).cloned() {
-            Some(entry) => {
-                self.set_text(&entry);
-                self.history_index = Some(index + 1);
-            }
-            None => {
-                let draft = std::mem::take(&mut self.stashed_draft);
-                self.set_text(&draft);
-                self.history_index = None;
-            }
+        } else {
+            let draft = std::mem::take(&mut self.stashed_draft);
+            self.set_text(&draft);
+            self.history_index = None;
         }
     }
 
@@ -387,16 +262,10 @@ impl Composer {
             .collect()
     }
 
-    fn selected_command(&self) -> Option<&'static str> {
-        let matches = self.menu_matches();
-        let index = self.menu_selected.min(matches.len().saturating_sub(1));
-        matches.get(index).map(|(name, _)| *name)
-    }
-
     fn submit(&mut self) -> ComposerAction {
         let value = self.text();
         if value.trim().is_empty() {
-            return ComposerAction::Continue;
+            return ComposerAction::Ignored;
         }
         if self.history.last() != Some(&value) {
             self.history.push(value.clone());
@@ -406,20 +275,36 @@ impl Composer {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ComposerAction {
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            return ComposerAction::Continue;
+        if !super::is_press(&key) {
+            return ComposerAction::Ignored;
         }
+        // Edits change the cursor or line length. History and undo can also
+        // replace a draft with another of the same size.
+        let state = |draft: &Self| {
+            (
+                draft.row,
+                draft.col,
+                draft.line().len(),
+                draft.lines.len(),
+                draft.menu_selected,
+                draft.menu_dismissed,
+                draft.history_index,
+                draft.last_cleared.is_some(),
+            )
+        };
+        let before = state(self);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let command_key = key.modifiers.contains(KeyModifiers::SUPER);
-        let menu_len = self.menu_matches().len();
-        let menu_open = menu_len > 0;
+        let menu = self.menu_matches();
+        let last = menu.len().saturating_sub(1);
+        let selected = menu.get(self.menu_selected.min(last)).map(|entry| entry.0);
         match key.code {
             KeyCode::BackTab => return ComposerAction::CycleMode,
             KeyCode::Tab if shift => return ComposerAction::CycleMode,
             KeyCode::Tab => {
-                if let Some(command) = self.selected_command() {
+                if let Some(command) = selected {
                     // The trailing space closes the menu and invites arguments.
                     self.set_text(&format!("{command} "));
                     self.edited();
@@ -427,7 +312,7 @@ impl Composer {
             }
             KeyCode::Enter if shift || alt || ctrl => self.insert_str("\n"),
             KeyCode::Enter => {
-                if let Some(command) = self.selected_command() {
+                if let Some(command) = selected {
                     self.set_text(command);
                 }
                 return self.submit();
@@ -446,7 +331,7 @@ impl Composer {
                 if self.is_empty() {
                     return ComposerAction::Exit;
                 }
-                self.delete_forward();
+                self.delete_forward(false);
             }
             KeyCode::Char('z') if ctrl => {
                 if let Some(draft) = self.last_cleared.take() {
@@ -454,144 +339,100 @@ impl Composer {
                     self.edited();
                 }
             }
-            KeyCode::Char('u') if ctrl => self.kill_to_start(),
-            KeyCode::Char('k') if ctrl => self.kill_to_end(),
+            KeyCode::Char('u') if ctrl && self.col > 0 => {
+                self.lines[self.row].replace_range(..self.col, "");
+                self.col = 0;
+                self.edited();
+            }
+            KeyCode::Char('k') if ctrl => self.delete_forward(true),
             KeyCode::Char('a') if ctrl => self.col = 0,
             KeyCode::Char('e') if ctrl => self.col = self.line().len(),
-            KeyCode::Char('w') if ctrl => self.delete_word_back(),
-            KeyCode::Char('b') if alt => self.word_left(),
-            KeyCode::Char('f') if alt => self.word_right(),
-            KeyCode::Backspace if alt || ctrl => self.delete_word_back(),
-            KeyCode::Backspace => self.delete_back(),
-            KeyCode::Delete => self.delete_forward(),
-            KeyCode::Left if alt || ctrl => self.word_left(),
-            KeyCode::Right if alt || ctrl => self.word_right(),
-            KeyCode::Left => self.move_left(),
-            KeyCode::Right => self.move_right(),
+            KeyCode::Char('w') if ctrl => self.delete_back(true),
+            KeyCode::Char('b') if alt => self.move_left(true),
+            KeyCode::Char('f') if alt => self.move_right(true),
+            KeyCode::Backspace => self.delete_back(alt || ctrl),
+            KeyCode::Delete => self.delete_forward(false),
+            KeyCode::Left => self.move_left(alt || ctrl),
+            KeyCode::Right => self.move_right(alt || ctrl),
             KeyCode::Home => self.col = 0,
             KeyCode::End => self.col = self.line().len(),
-            KeyCode::Esc => {
-                if menu_open {
-                    self.menu_dismissed = true;
-                }
+            KeyCode::Esc if !menu.is_empty() => self.menu_dismissed = true,
+            KeyCode::Up if !menu.is_empty() => {
+                self.menu_selected = self.menu_selected.min(last).saturating_sub(1)
             }
-            KeyCode::Up => {
-                if menu_open {
-                    self.menu_selected = self.menu_selected.min(menu_len - 1).saturating_sub(1);
-                } else if !self.move_up() {
-                    self.history_prev();
-                }
+            KeyCode::Down if !menu.is_empty() => {
+                self.menu_selected = (self.menu_selected + 1).min(last)
             }
-            KeyCode::Down => {
-                if menu_open {
-                    self.menu_selected = (self.menu_selected + 1).min(menu_len - 1);
-                } else if !self.move_down() {
-                    self.history_next();
-                }
-            }
+            KeyCode::Up => self.move_vertical(true),
+            KeyCode::Down => self.move_vertical(false),
             KeyCode::Char(character) if !ctrl && !alt && !command_key => {
                 let mut buffer = [0u8; 4];
                 self.insert_str(character.encode_utf8(&mut buffer));
             }
             _ => {}
         }
-        ComposerAction::Continue
+        if state(self) == before {
+            ComposerAction::Ignored
+        } else {
+            ComposerAction::Continue
+        }
     }
 
-    /// Splits the draft into rows of at most `width` cells.
-    fn visual_rows(&self, width: usize) -> Vec<VisualRow> {
-        let width = width.max(1);
+    /// Wrap the draft and locate the cursor in the same grapheme pass.
+    fn visual_rows(&self, width: usize) -> (Vec<&str>, usize, usize) {
         let mut rows = Vec::new();
+        let mut cursor = (0, 0);
         for (index, line) in self.lines.iter().enumerate() {
-            let mut start = 0usize;
-            let mut used = 0usize;
+            let mut start = 0;
+            let mut used = 0;
             for (offset, grapheme) in line.grapheme_indices(true) {
-                let grapheme_width = display_width(grapheme);
-                if used > 0 && used + grapheme_width > width {
-                    rows.push(VisualRow {
-                        line: index,
-                        start,
-                        end: offset,
-                    });
+                let cells = display_width(grapheme);
+                if used > 0 && used + cells > width {
+                    rows.push(&line[start..offset]);
                     start = offset;
                     used = 0;
                 }
-                used += grapheme_width;
+                if index == self.row && offset == self.col {
+                    cursor = (rows.len(), used);
+                }
+                used += cells;
             }
-            rows.push(VisualRow {
-                line: index,
-                start,
-                end: line.len(),
-            });
-            // A cursor after a completely full row would sit outside the box;
-            // give it its own empty row instead.
-            if index == self.row && self.col >= line.len() && !line.is_empty() && used >= width {
-                rows.push(VisualRow {
-                    line: index,
-                    start: line.len(),
-                    end: line.len(),
-                });
+            rows.push(&line[start..]);
+            if index == self.row && self.col == line.len() {
+                // A full row leaves no cell for the cursor.
+                if used >= width {
+                    rows.push("");
+                    used = 0;
+                }
+                cursor = (rows.len() - 1, used);
             }
         }
-        rows
-    }
-
-    /// Visual row index and cell column of the cursor.
-    fn cursor_visual(&self, rows: &[VisualRow]) -> (usize, usize) {
-        let mut fallback = (0usize, 0usize);
-        for (index, row) in rows.iter().enumerate() {
-            if row.line != self.row {
-                continue;
-            }
-            let column = match self.line().get(row.start..self.col.max(row.start)) {
-                Some(prefix) => display_width(prefix),
-                None => 0,
-            };
-            if row.start <= self.col && self.col < row.end {
-                return (index, column);
-            }
-            fallback = (index, column);
-        }
-        fallback
+        (rows, cursor.0, cursor.1)
     }
 }
 
 fn snap_to_boundary(line: &str, col: usize) -> usize {
-    if col >= line.len() {
-        return line.len();
-    }
-    for (start, grapheme) in line.grapheme_indices(true) {
-        if start >= col {
-            return start;
-        }
-        let end = start + grapheme.len();
-        if end >= col {
-            return end;
+    if col < line.len() {
+        for (start, _) in line.grapheme_indices(true) {
+            if start >= col {
+                return start;
+            }
         }
     }
     line.len()
 }
 
 fn prev_boundary(line: &str, col: usize) -> usize {
-    match line
-        .grapheme_indices(true)
-        .map(|(start, _)| start)
-        .take_while(|start| *start < col)
-        .last()
-    {
-        Some(start) => start,
+    match line[..col].grapheme_indices(true).next_back() {
+        Some((start, _)) => start,
         None => 0,
     }
 }
 
 fn next_boundary(line: &str, col: usize) -> usize {
-    match line
-        .grapheme_indices(true)
-        .map(|(start, grapheme)| start + grapheme.len())
-        .find(|end| *end > col)
-    {
-        Some(end) => end,
-        None => line.len(),
+    match line[col..].graphemes(true).next() {
+        Some(grapheme) => col + grapheme.len(),
+        None => col,
     }
 }
 
@@ -600,39 +441,34 @@ fn is_blank(grapheme: &str) -> bool {
 }
 
 fn word_left_index(line: &str, col: usize) -> usize {
-    let graphemes: Vec<(usize, &str)> = line
-        .grapheme_indices(true)
-        .take_while(|(start, _)| *start < col)
-        .collect();
-    let mut index = graphemes.len();
-    while index > 0 && graphemes.get(index - 1).is_some_and(|(_, g)| is_blank(g)) {
-        index -= 1;
+    let mut start = col;
+    let mut in_word = false;
+    for (index, grapheme) in line[..col].grapheme_indices(true).rev() {
+        if is_blank(grapheme) {
+            if in_word {
+                break;
+            }
+        } else {
+            in_word = true;
+        }
+        start = index;
     }
-    while index > 0 && graphemes.get(index - 1).is_some_and(|(_, g)| !is_blank(g)) {
-        index -= 1;
-    }
-    match graphemes.get(index) {
-        Some((start, _)) => *start,
-        None => col,
-    }
+    start
 }
 
 fn word_right_index(line: &str, col: usize) -> usize {
-    let mut graphemes = line
-        .grapheme_indices(true)
-        .filter(|(start, _)| *start >= col)
-        .peekable();
+    let mut graphemes = line[col..].grapheme_indices(true).peekable();
     while graphemes.peek().is_some_and(|(_, g)| is_blank(g)) {
         graphemes.next();
     }
     let mut end = col;
     for (start, grapheme) in graphemes {
         if is_blank(grapheme) {
-            return start;
+            return col + start;
         }
-        end = start + grapheme.len();
+        end = col + start + grapheme.len();
     }
-    end.max(col)
+    end
 }
 
 /// Byte offset of the grapheme boundary closest to `column` cells.
@@ -650,7 +486,7 @@ fn column_to_offset(line: &str, column: usize) -> usize {
 
 /// Everything around the draft that the composer draws.
 pub(crate) struct ComposerChrome<'a> {
-    pub(crate) status: &'a StatusInfo,
+    pub(crate) status: &'a Line<'a>,
     pub(crate) mode: PermissionMode,
     pub(crate) flash: Option<&'a str>,
     pub(crate) theme: &'a Theme,
@@ -674,12 +510,9 @@ pub(crate) fn draw_composer(
     let pill = mode_pill(chrome.mode, theme);
     let pill_width = (display_width(&pill.content) as u16).min(area.width);
     let status_width = area.width.saturating_sub(pill_width.saturating_add(1));
+    frame.render_widget(chrome.status, Rect::new(area.x, y, status_width, 1));
     frame.render_widget(
-        Paragraph::new(status_line(chrome.status, theme)),
-        Rect::new(area.x, y, status_width, 1),
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(pill)),
+        pill,
         Rect::new(area.right().saturating_sub(pill_width), y, pill_width, 1),
     );
     y = y.saturating_add(1);
@@ -688,19 +521,11 @@ pub(crate) fn draw_composer(
     let available = bottom.saturating_sub(y).saturating_sub(1);
     let inner_width = area.width.saturating_sub(2);
     let text_width = usize::from(inner_width.saturating_sub(PROMPT_WIDTH)).max(1);
-    let rows = composer.visual_rows(text_width);
-    let (cursor_row, cursor_column) = composer.cursor_visual(&rows);
+    let (rows, cursor_row, cursor_column) = composer.visual_rows(text_width);
     let wanted = rows.len().clamp(1, MAX_VISIBLE_LINES) as u16;
     let box_height = wanted.saturating_add(2).min(available);
     let visible = usize::from(box_height.saturating_sub(2));
-    if visible > 0 {
-        if cursor_row < composer.scroll {
-            composer.scroll = cursor_row;
-        } else if cursor_row >= composer.scroll + visible {
-            composer.scroll = cursor_row + 1 - visible;
-        }
-        composer.scroll = composer.scroll.min(rows.len().saturating_sub(visible));
-    }
+    let scroll = super::scroll_offset(composer.scroll, cursor_row, rows.len(), visible.max(1));
     let box_area = Rect::new(area.x, y, area.width, box_height);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -718,16 +543,8 @@ pub(crate) fn draw_composer(
             ),
         ]));
     } else {
-        for row in rows.iter().skip(composer.scroll).take(visible) {
-            let text = match composer
-                .lines
-                .get(row.line)
-                .and_then(|line| line.get(row.start..row.end))
-            {
-                Some(text) => text.to_string(),
-                None => String::new(),
-            };
-            let prefix = if row.line == 0 && row.start == 0 {
+        for (index, text) in rows.into_iter().enumerate().skip(scroll).take(visible) {
+            let prefix = if index == 0 {
                 Span::styled("❯ ", theme.success.add_modifier(Modifier::BOLD))
             } else {
                 Span::raw("  ")
@@ -737,23 +554,15 @@ pub(crate) fn draw_composer(
     }
     frame.render_widget(Paragraph::new(lines), inner);
     if visible > 0 && inner.width > 0 && inner.height > 0 {
-        let column = match u16::try_from(cursor_column) {
-            Ok(column) => column,
-            Err(_) => u16::MAX,
-        };
+        composer.scroll = scroll;
+        // The cursor is in a visible row and at most one grapheme past the edge.
+        let column = cursor_column.min(usize::from(inner.width)) as u16;
         let x = inner
             .x
             .saturating_add(PROMPT_WIDTH)
             .saturating_add(column)
-            .min(inner.right().saturating_sub(1));
-        let row_offset = match u16::try_from(cursor_row.saturating_sub(composer.scroll)) {
-            Ok(offset) => offset,
-            Err(_) => 0,
-        };
-        let cursor_y = inner
-            .y
-            .saturating_add(row_offset)
-            .min(inner.bottom().saturating_sub(1));
+            .min(inner.right() - 1);
+        let cursor_y = inner.y + (cursor_row - composer.scroll) as u16;
         frame.set_cursor_position(Position::new(x, cursor_y));
     }
     y = y.saturating_add(box_height);
@@ -823,67 +632,64 @@ pub(crate) fn draw_composer(
 pub(crate) async fn read_input(
     screen: &mut Screen,
     composer: &mut Composer,
-    status: &StatusInfo,
+    status: &Line<'_>,
     mode: &mut PermissionMode,
 ) -> Result<Option<String>, String> {
     let mut flash: Option<(String, Instant)> = None;
+    let theme = screen.theme;
+    let mut dirty = true;
     loop {
-        let theme = screen.theme;
-        let current_mode = *mode;
-        let flash_text = flash.as_ref().map(|(text, _)| text.as_str());
-        let drawn = screen.draw(|frame| {
-            draw_composer(
-                frame,
-                composer,
-                &ComposerChrome {
-                    status,
-                    mode: current_mode,
-                    flash: flash_text,
-                    theme: &theme,
-                },
-            );
-        });
-        if let Err(error) = drawn {
-            return Err(error);
+        if dirty {
+            let chrome = ComposerChrome {
+                status,
+                mode: *mode,
+                flash: flash.as_ref().map(|(text, _)| text.as_str()),
+                theme: &theme,
+            };
+            if let Err(error) = screen.draw(|frame| draw_composer(frame, composer, &chrome)) {
+                return Err(error);
+            }
+            dirty = false;
         }
-        let expiry = flash.as_ref().map(|(_, expiry)| *expiry);
-        let event = match expiry {
-            Some(expiry) => {
-                tokio::select! {
-                    event = screen.events.next() => Some(event),
-                    _ = tokio::time::sleep_until(expiry) => None,
+        let input = super::next_input(&mut screen.events);
+        let event = if let Some((_, expiry)) = &flash {
+            tokio::select! {
+                event = input => event,
+                _ = tokio::time::sleep_until(*expiry) => {
+                    flash = None;
+                    dirty = true;
+                    continue;
                 }
             }
-            None => Some(screen.events.next().await),
+        } else {
+            input.await
         };
-        let event = match event {
-            // The flash expired: clear it and redraw.
-            None => {
-                flash = None;
+        let action = match event {
+            Err(_) => return Ok(None),
+            Ok(Event::Paste(text)) => {
+                dirty = composer.handle_paste(&text);
                 continue;
             }
-            Some(Some(Ok(event))) => event,
-            Some(Some(Err(_)) | None) => return Ok(None),
+            Ok(Event::Resize(..)) => ComposerAction::Continue,
+            Ok(Event::Key(key)) => composer.handle_key(key),
+            _ => continue,
         };
-        match event {
-            Event::Paste(text) => composer.handle_paste(&text),
-            Event::Key(key) => match composer.handle_key(key) {
-                ComposerAction::Continue => {}
-                ComposerAction::Submit(value) => return Ok(Some(value)),
-                ComposerAction::Exit => return Ok(None),
-                ComposerAction::CycleMode => {
-                    *mode = mode.next_interactive();
-                    flash = Some((
-                        format!("{} mode — {}", mode.label(), mode.description()),
-                        Instant::now() + FLASH_DURATION,
-                    ));
-                }
-                ComposerAction::Flash(text) => {
-                    flash = Some((text, Instant::now() + FLASH_DURATION));
-                }
-            },
-            _ => {}
-        }
+        let message = match action {
+            ComposerAction::Ignored => continue,
+            ComposerAction::Continue => {
+                dirty = true;
+                continue;
+            }
+            ComposerAction::Submit(value) => return Ok(Some(value)),
+            ComposerAction::Exit => return Ok(None),
+            ComposerAction::CycleMode => {
+                *mode = mode.next_interactive();
+                format!("{} mode — {}", mode.label(), mode.description())
+            }
+            ComposerAction::Flash(text) => text,
+        };
+        flash = Some((message, Instant::now() + FLASH_DURATION));
+        dirty = true;
     }
 }
 
@@ -907,6 +713,18 @@ mod tests {
             composer.handle_key(key(KeyCode::Char(character)));
         }
         composer
+    }
+
+    #[test]
+    fn ignored_keys_do_not_request_a_redraw() {
+        let mut composer = typed("hello");
+        for code in [KeyCode::F(1), KeyCode::Right, KeyCode::Tab, KeyCode::Delete] {
+            assert_eq!(composer.handle_key(key(code)), ComposerAction::Ignored);
+        }
+        assert_eq!(
+            composer.handle_key(key(KeyCode::Left)),
+            ComposerAction::Continue
+        );
     }
 
     #[test]
@@ -1029,13 +847,7 @@ mod tests {
             Err(error) => panic!("terminal: {error}"),
         };
         let theme = Theme::build(ThemeMode::Auto, false);
-        let status = StatusInfo {
-            model: "codex/gpt".into(),
-            branch: Some("main".into()),
-            session_id: None,
-            cost_micro: 0,
-            context_percent: Some(0.4),
-        };
+        let status = crate::tui::render::status_line("codex/gpt", Some("main"), None, &theme);
         let chrome = ComposerChrome {
             status: &status,
             mode: PermissionMode::Default,

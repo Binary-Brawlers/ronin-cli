@@ -1,10 +1,14 @@
 use crate::*;
 use async_trait::async_trait;
-use ignore::WalkBuilder;
+use ignore::{
+    gitignore::{Gitignore, GitignoreBuilder},
+    WalkBuilder,
+};
 use regex::Regex;
 use serde_json::{json, Value};
 use similar::TextDiff;
 use std::{
+    borrow::Cow,
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -40,6 +44,19 @@ impl WorkspacePolicy {
         value: &str,
         directory: bool,
     ) -> Result<(PathBuf, String), String> {
+        match self.resolve_existing_with_rules(value, directory) {
+            Ok((path, name, _)) => Ok((path, name)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Like `resolve_existing`, but also returns the ignore rules loaded for the target so
+    /// callers such as `list_dir` can filter children without reloading them.
+    fn resolve_existing_with_rules(
+        &self,
+        value: &str,
+        directory: bool,
+    ) -> Result<(PathBuf, String, Option<Gitignore>), String> {
         let candidate = self.root.join(value);
         let raw = match candidate.strip_prefix(&self.root) {
             Ok(path) => path,
@@ -71,10 +88,12 @@ impl WorkspacePolicy {
             }
             .into());
         }
-        if self.is_ignored(&actual) {
+        let rules = self.ignore_rules_for(&actual);
+        if is_ignored_by(rules.as_ref(), &actual) {
             return Err("Path is ignored by .gitignore or .roninignore.".into());
         }
-        Ok((actual.clone(), relative(&self.root, &actual)))
+        let name = relative(&self.root, &actual);
+        Ok((actual, name, rules))
     }
     pub fn resolve_write(&self, value: &str) -> Result<(PathBuf, String), String> {
         match self.validate_write_path(value) {
@@ -115,33 +134,51 @@ impl WorkspacePolicy {
         Ok((candidate, name))
     }
     fn is_ignored(&self, path: &Path) -> bool {
-        self.ignore_rules().is_some_and(|rules| {
-            rules
-                .matched_path_or_any_parents(path, path.is_dir())
-                .is_ignore()
-        })
+        is_ignored_by(self.ignore_rules_for(path).as_ref(), path)
     }
 
-    fn ignore_rules(&self) -> Option<ignore::gitignore::Gitignore> {
-        let mut patterns = ignore::gitignore::GitignoreBuilder::new(&self.root);
-        let mut walker = WalkBuilder::new(&self.root);
-        walker
-            .hidden(false)
-            .git_ignore(false)
-            .git_exclude(false)
-            .parents(false);
-        for entry in walker.build().filter_map(Result::ok) {
-            if entry.file_type().is_some_and(|kind| kind.is_file())
-                && matches!(
-                    entry.file_name().to_str(),
-                    Some(".gitignore" | ".roninignore")
-                )
-            {
-                let _ = patterns.add(entry.path());
+    /// Load `.gitignore`/`.roninignore` files from the workspace root down to `target`'s
+    /// directory (including `target` itself when it is a directory), parent before child.
+    /// Only this ancestor chain can affect `target` or its direct children, so the rest of the
+    /// workspace is never walked. Symlinked ignore files are skipped, as the old walker did.
+    fn ignore_rules_for(&self, target: &Path) -> Option<Gitignore> {
+        let deepest = if target.is_dir() {
+            target
+        } else {
+            match target.parent() {
+                Some(parent) => parent,
+                None => &self.root,
             }
+        };
+        let below_root = match deepest.strip_prefix(&self.root) {
+            Ok(path) => path,
+            Err(_) => Path::new(""),
+        };
+        let mut patterns = GitignoreBuilder::new(&self.root);
+        let mut directory = self.root.clone();
+        let mut add_ignore_files = |folder: &Path| {
+            for file_name in [".gitignore", ".roninignore"] {
+                let file = folder.join(file_name);
+                if fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+                    let _ = patterns.add(&file);
+                }
+            }
+        };
+        add_ignore_files(&directory);
+        for part in below_root.components() {
+            directory.push(part);
+            add_ignore_files(&directory);
         }
         patterns.build().ok()
     }
+}
+
+fn is_ignored_by(rules: Option<&Gitignore>, path: &Path) -> bool {
+    rules.is_some_and(|rules| {
+        rules
+            .matched_path_or_any_parents(path, path.is_dir())
+            .is_ignore()
+    })
 }
 
 pub fn create_read_only_tools(cwd: impl AsRef<Path>) -> Result<Vec<DynTool>, String> {
@@ -192,6 +229,9 @@ impl AgentTool for ReadFile {
             "Read a UTF-8 text file inside the workspace with one-based line offsets.",
             json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"default":1},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200}},"required":["path"],"additionalProperties":false}),
         )
+    }
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("read_file")
     }
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Read
@@ -278,6 +318,9 @@ impl AgentTool for ListDir {
             json!({"type":"object","properties":{"path":{"type":"string","default":"."}},"additionalProperties":false}),
         )
     }
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("list_dir")
+    }
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Read
     }
@@ -286,7 +329,7 @@ impl AgentTool for ListDir {
         let args = args.clone();
         run_read(move || {
             let path = directory_arg(&args, "path");
-            let (abs, rel) = match policy.resolve_existing(path, true) {
+            let (abs, rel, rules) = match policy.resolve_existing_with_rules(path, true) {
                 Ok(value) => value,
                 Err(error) => return Err(error.to_string()),
             };
@@ -295,20 +338,13 @@ impl AgentTool for ListDir {
                 Ok(value) => value,
                 Err(error) => return Err(error.to_string()),
             };
-            let rules = policy.ignore_rules();
             for entry in entries {
                 let e = match entry {
                     Ok(value) => value,
                     Err(error) => return Err(error.to_string()),
                 };
                 let p = e.path();
-                if secret_path(&relative(policy.root(), &p))
-                    || rules.as_ref().is_some_and(|rules| {
-                        rules
-                            .matched_path_or_any_parents(&p, p.is_dir())
-                            .is_ignore()
-                    })
-                {
+                if secret_path(&relative(policy.root(), &p)) || is_ignored_by(rules.as_ref(), &p) {
                     continue;
                 }
                 let ft = match e.file_type() {
@@ -344,6 +380,9 @@ impl AgentTool for Glob {
             "Find workspace files whose relative paths match a glob pattern.",
             json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"],"additionalProperties":false}),
         )
+    }
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("glob")
     }
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Read
@@ -395,6 +434,9 @@ impl AgentTool for Grep {
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","default":"."},"ignore_case":{"type":"boolean","default":false}},"required":["pattern"],"additionalProperties":false}),
         )
     }
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("grep")
+    }
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Read
     }
@@ -428,20 +470,25 @@ impl AgentTool for Grep {
                 if cancel.is_cancelled() {
                     return Err("grep aborted.".into());
                 }
-                if !e.file_type().is_some_and(|t| t.is_file())
-                    || secret_path(&relative(policy.root(), e.path()))
-                {
+                if !e.file_type().is_some_and(|t| t.is_file()) {
                     continue;
                 }
-                if let Ok(text) = fs::read_to_string(e.path()) {
+                let rel = relative(policy.root(), e.path());
+                if secret_path(&rel) || !e.metadata().is_ok_and(|m| m.len() <= MAX_FILE_BYTES) {
+                    continue;
+                }
+                let bytes = match fs::read(e.path()) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                // Skip binaries before paying for UTF-8 validation.
+                if bytes.contains(&0) {
+                    continue;
+                }
+                if let Ok(text) = String::from_utf8(bytes) {
                     for (i, line) in text.lines().enumerate() {
                         if re.is_match(line) {
-                            out.push(format!(
-                                "{}:{}:{}",
-                                relative(policy.root(), e.path()),
-                                i + 1,
-                                line
-                            ));
+                            out.push(format!("{rel}:{}:{line}", i + 1));
                             if out.len() >= 1000 {
                                 break;
                             }
@@ -468,6 +515,7 @@ enum MutationKind {
     Edit,
     MultiEdit,
 }
+#[derive(Clone)]
 struct Mutation {
     policy: Arc<WorkspacePolicy>,
     kind: MutationKind,
@@ -476,21 +524,27 @@ impl Mutation {
     fn new(policy: Arc<WorkspacePolicy>, kind: MutationKind) -> Self {
         Self { policy, kind }
     }
-    fn name(&self) -> &'static str {
+    fn tool_name(&self) -> &'static str {
         match self.kind {
             MutationKind::Write => "write_file",
             MutationKind::Edit => "edit_file",
             MutationKind::MultiEdit => "multi_edit",
         }
     }
-    fn plan(&self, args: &Value) -> Result<(PathBuf, FileChange, String), String> {
+    /// Resolve the target and compute its new contents. The unified diff is only built when
+    /// `include_diff` is set, because only the permission preview displays it.
+    fn plan(
+        &self,
+        args: &Value,
+        include_diff: bool,
+    ) -> Result<(PathBuf, FileChange, Option<String>), String> {
         let path = match string(args, "path") {
             Ok(path) => path,
-            Err(error) => return Err(format!("{}: {error}", self.name())),
+            Err(error) => return Err(format!("{}: {error}", self.tool_name())),
         };
         let (abs, rel) = match self.policy.resolve_write(path) {
             Ok(target) => target,
-            Err(error) => return Err(format!("{}: {error}", self.name())),
+            Err(error) => return Err(format!("{}: {error}", self.tool_name())),
         };
         let before = match fs::read_to_string(&abs) {
             Ok(text) => Some(text),
@@ -527,10 +581,12 @@ impl Mutation {
                 "Refusing to write content containing a detected {s}."
             ));
         }
-        let diff = TextDiff::from_lines(before_text, &after)
-            .unified_diff()
-            .header(&format!("a/{rel}"), &format!("b/{rel}"))
-            .to_string();
+        let diff = include_diff.then(|| {
+            TextDiff::from_lines(before_text, &after)
+                .unified_diff()
+                .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                .to_string()
+        });
         Ok((
             abs,
             FileChange {
@@ -553,10 +609,13 @@ impl AgentTool for Mutation {
             MutationKind::MultiEdit => json!({"path":{"type":"string"},"edits":{"type":"array"}}),
         };
         definition(
-            self.name(),
+            self.tool_name(),
             "Modify a text file inside the workspace.",
             json!({"type":"object","properties":props}),
         )
+    }
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.tool_name())
     }
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Edit
@@ -565,33 +624,49 @@ impl AgentTool for Mutation {
         &self,
         args: &Value,
     ) -> Result<Option<ToolPermissionDescription>, String> {
-        let (_, change, preview) = match self.plan(args) {
-            Ok(plan) => plan,
-            Err(error) => return Err(error),
-        };
+        let tool = self.clone();
+        let args = args.clone();
+        // Planning reads the target file, so keep it off async workers.
+        let (_, change, preview) =
+            match tokio::task::spawn_blocking(move || tool.plan(&args, true)).await {
+                Ok(Ok(plan)) => plan,
+                Ok(Err(error)) => return Err(error),
+                Err(error) => return Err(format!("Workspace read failed: {error}")),
+            };
         Ok(Some(ToolPermissionDescription {
-            summary: format!("{} will modify {}", self.name(), change.path),
-            preview: Some(preview),
-            persistence_key: self.name().into(),
+            summary: format!("{} will modify {}", self.tool_name(), change.path),
+            preview,
+            persistence_key: self.tool_name().into(),
             warning: None,
         }))
     }
     async fn execute(&self, args: &Value, _: &CancellationToken) -> ToolResult {
-        let (path, change, _) = match self.plan(args) {
-            Ok(plan) => plan,
-            Err(error) => return ToolResult::error(error),
-        };
-        if let Some(parent) = path.parent() {
-            if let Err(error) = fs::create_dir_all(parent) {
-                return ToolResult::error(error.to_string());
+        let tool = self.clone();
+        let args = args.clone();
+        let applied = tokio::task::spawn_blocking(move || {
+            let (path, change, _) = match tool.plan(&args, false) {
+                Ok(plan) => plan,
+                Err(error) => return Err(error),
+            };
+            if let Some(parent) = path.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    return Err(error.to_string());
+                }
             }
-        }
-        if let Err(error) = write_atomic(&path, &change.after) {
-            return ToolResult::error(error);
-        }
+            match write_atomic(&path, &change.after) {
+                Ok(()) => Ok(change),
+                Err(error) => Err(error),
+            }
+        })
+        .await;
+        let change = match applied {
+            Ok(Ok(change)) => change,
+            Ok(Err(error)) => return ToolResult::error(error),
+            Err(error) => return ToolResult::error(format!("Workspace write failed: {error}")),
+        };
         let undo_bytes = change.before.as_ref().map_or(0, String::len) + change.after.len();
         ToolResult {
-            result: format!("{} updated {}.", self.name(), change.path),
+            result: format!("{} updated {}.", self.tool_name(), change.path),
             is_error: false,
             metadata: ToolResultMetadata {
                 affected_paths: vec![change.path.clone()],
@@ -794,6 +869,9 @@ impl AgentTool for Bash {
             json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120,"default":30}},"required":["command"],"additionalProperties":false}),
         )
     }
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("bash")
+    }
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Shell
     }
@@ -902,7 +980,8 @@ impl AgentTool for Bash {
         let output_truncated = out.len() > MAX_OUTPUT_BYTES || err.len() > MAX_OUTPUT_BYTES;
         let out = String::from_utf8_lossy(&out[..out.len().min(MAX_OUTPUT_BYTES)]);
         let err = String::from_utf8_lossy(&err[..err.len().min(MAX_OUTPUT_BYTES)]);
-        if let Some(s) = detect_secret(&format!("{out}\n{err}")) {
+        // Scan both streams in place rather than concatenating up to 2 MiB of output.
+        if let Some(s) = detect_secret_in(&[&*out, &*err]) {
             return ToolResult::error(format!(
                 "Command output withheld because it contained a detected {s}. Exit code: {:?}.",
                 status.code()
@@ -935,6 +1014,12 @@ pub fn normalize_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 pub fn detect_secret(text: &str) -> Option<&'static str> {
+    detect_secret_in(&[text])
+}
+
+/// Report the first secret kind found in any of `texts`, checking kinds in priority order so
+/// the result matches scanning the texts as one newline-joined string.
+fn detect_secret_in(texts: &[&str]) -> Option<&'static str> {
     static PRIVATE_KEY: std::sync::LazyLock<Result<Regex, regex::Error>> =
         std::sync::LazyLock::new(|| {
             Regex::new(r"(?i)-----begin (rsa |ec |openssh )?private key-----")
@@ -943,18 +1028,20 @@ pub fn detect_secret(text: &str) -> Option<&'static str> {
         std::sync::LazyLock::new(|| {
             Regex::new(r"(?i)(sk-[a-z0-9_-]{20,}|gh[opusr]_[a-z0-9]{20,}|workos_[a-z0-9_-]{20,})")
         });
-    for (pattern, kind) in [(&*PRIVATE_KEY, "private key"), (&*API_TOKEN, "API token")] {
+    static AWS_SECRET: std::sync::LazyLock<Result<Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)aws_secret_access_key="));
+    for (pattern, kind) in [
+        (&*PRIVATE_KEY, "private key"),
+        (&*API_TOKEN, "API token"),
+        (&*AWS_SECRET, "AWS secret"),
+    ] {
         match pattern {
-            Ok(regex) if regex.is_match(text) => return Some(kind),
+            Ok(regex) if texts.iter().any(|text| regex.is_match(text)) => return Some(kind),
             Ok(_) => {}
             Err(_) => return Some("potential secret"),
         }
     }
-    if text.to_ascii_lowercase().contains("aws_secret_access_key=") {
-        Some("AWS secret")
-    } else {
-        None
-    }
+    None
 }
 fn secret_path(path: &str) -> bool {
     Path::new(path).components().any(|c| {
@@ -1007,8 +1094,9 @@ fn relative(root: &Path, path: &Path) -> String {
     .replace('\\', "/")
 }
 fn truncate(mut value: String) -> String {
-    if value.chars().count() > MAX_RESULT_CHARS {
-        value = value.chars().take(MAX_RESULT_CHARS).collect();
+    // A single bounded pass: `nth` stops at the first character past the limit.
+    if let Some((byte_index, _)) = value.char_indices().nth(MAX_RESULT_CHARS) {
+        value.truncate(byte_index);
         value.push_str("\n[result truncated]")
     }
     value
@@ -1022,11 +1110,20 @@ fn replace_once(input: &str, edit: &Value) -> Result<String, String> {
         Some(new) => new,
         None => return Err("new_string must be a string.".into()),
     };
-    let count = input.matches(old).count();
-    if count != 1 {
+    let mut matches = input.match_indices(old);
+    let index = match matches.next() {
+        Some((index, _)) => index,
+        None => return Err("old_string must occur exactly once; found 0.".into()),
+    };
+    if matches.next().is_some() {
+        let count = 2 + matches.count();
         return Err(format!(
             "old_string must occur exactly once; found {count}."
         ));
     }
-    Ok(input.replacen(old, new, 1))
+    let mut output = String::with_capacity(input.len() - old.len() + new.len());
+    output.push_str(&input[..index]);
+    output.push_str(new);
+    output.push_str(&input[index + old.len()..]);
+    Ok(output)
 }

@@ -13,13 +13,13 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Incremental Markdown renderer; feed it complete lines in order.
 #[derive(Debug, Default)]
 pub(crate) struct MarkdownStream {
-    /// Language of the currently open fenced code block, if any.
-    code_language: Option<String>,
+    in_code_block: bool,
 }
 
 impl MarkdownStream {
@@ -37,34 +37,33 @@ impl MarkdownStream {
         let width = width.max(1);
         let line = sanitize_terminal_text(raw);
         let trimmed = line.trim_start();
-        if self.code_language.is_some() {
+        if self.in_code_block {
             if trimmed.starts_with("```") {
-                self.code_language = None;
-                return vec![Line::from(Span::styled("╰─", theme.border))];
+                return self.finish(theme);
             }
             return code_lines(&line, width, theme);
         }
         if let Some(language) = trimmed.strip_prefix("```") {
-            let language = language.trim().to_string();
+            let language = language.trim();
             let header = if language.is_empty() {
                 Line::from(Span::styled("╭─", theme.border))
             } else {
                 Line::from(vec![
                     Span::styled("╭─ ", theme.border),
-                    Span::styled(language.clone(), theme.muted.add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        language.to_owned(),
+                        theme.muted.add_modifier(Modifier::BOLD),
+                    ),
                 ])
             };
-            self.code_language = Some(language);
+            self.in_code_block = true;
             return vec![header];
         }
         if trimmed.is_empty() {
             return vec![Line::default()];
         }
         if is_horizontal_rule(trimmed) {
-            return vec![Line::from(Span::styled(
-                "─".repeat(width.min(60)),
-                theme.border,
-            ))];
+            return vec![Line::styled("─".repeat(width.min(60)), theme.border)];
         }
         if let Some((level, heading)) = parse_heading(trimmed) {
             let style = match level {
@@ -86,19 +85,7 @@ impl MarkdownStream {
         }
         // Cap nesting so deep indentation cannot starve the text column.
         let indent = (line.len() - trimmed.len()).min(width / 3);
-        if let Some(item) = strip_bullet(trimmed) {
-            let prefix = [
-                Span::raw(" ".repeat(indent)),
-                Span::styled("• ", theme.accent),
-            ];
-            return wrap_styled(
-                &parse_inline(item, theme.text, theme),
-                width,
-                &prefix,
-                theme,
-            );
-        }
-        if let Some((marker, item)) = strip_number(trimmed) {
+        if let Some((marker, item)) = list_item(trimmed) {
             let prefix = [
                 Span::raw(" ".repeat(indent)),
                 Span::styled(format!("{marker} "), theme.accent),
@@ -115,7 +102,7 @@ impl MarkdownStream {
 
     /// Closes a code block the model never terminated.
     pub(crate) fn finish(&mut self, theme: &Theme) -> Vec<Line<'static>> {
-        if self.code_language.take().is_some() {
+        if std::mem::take(&mut self.in_code_block) {
             vec![Line::from(Span::styled("╰─", theme.border))]
         } else {
             Vec::new()
@@ -136,11 +123,11 @@ fn code_lines(line: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.len() >= 3
-        && ["-", "*", "_"]
-            .iter()
-            .any(|marker| compact.chars().all(|c| c.to_string() == *marker))
+    let mut markers = line.chars().filter(|c| !c.is_whitespace());
+    let Some(marker @ ('-' | '*' | '_')) = markers.next() else {
+        return false;
+    };
+    markers.next() == Some(marker) && markers.next() == Some(marker) && markers.all(|c| c == marker)
 }
 
 fn parse_heading(line: &str) -> Option<(usize, &str)> {
@@ -154,114 +141,76 @@ fn parse_heading(line: &str) -> Option<(usize, &str)> {
     }
 }
 
-fn strip_bullet(line: &str) -> Option<&str> {
-    ["- ", "* ", "+ "]
-        .iter()
-        .find_map(|marker| line.strip_prefix(marker))
-}
-
-fn strip_number(line: &str) -> Option<(&str, &str)> {
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    if digits == 0 || digits > 9 {
-        return None;
-    }
-    let rest = match line.get(digits..) {
-        Some(rest) => rest,
-        None => return None,
-    };
-    let marker = match line.get(..=digits) {
-        Some(marker) => marker,
-        None => return None,
-    };
-    if rest.starts_with(". ") || rest.starts_with(") ") {
-        match rest.get(2..) {
-            Some(item) => Some((marker, item)),
-            None => None,
+fn list_item(line: &str) -> Option<(&str, &str)> {
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(item) = line.strip_prefix(bullet) {
+            return Some(("•", item));
         }
-    } else {
-        None
     }
+    let digits = line.bytes().take(10).take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && (line[digits..].starts_with(". ") || line[digits..].starts_with(") "))
+    {
+        return Some((&line[..=digits], &line[digits + 2..]));
+    }
+    None
 }
 
 /// Splits inline `**bold**`, `*italic*`, and `` `code` `` spans into styled
 /// segments. Unmatched markers are kept literally.
-pub(crate) fn parse_inline(text: &str, base: Style, theme: &Theme) -> Vec<(String, Style)> {
-    let chars: Vec<char> = text.chars().collect();
+pub(crate) fn parse_inline<'a>(text: &'a str, base: Style, theme: &Theme) -> Vec<(&'a str, Style)> {
     let mut segments = Vec::new();
-    let mut literal = String::new();
-    let mut index = 0usize;
-    while let Some(&character) = chars.get(index) {
-        let next = chars.get(index + 1).copied();
-        if character == '`' {
-            if let Some(end) = find_from(&chars, index + 1, |c, _| c == '`') {
-                if end > index + 1 {
-                    flush_literal(&mut literal, base, &mut segments);
-                    segments.push((collect(&chars, index + 1, end), base.patch(theme.code)));
-                    index = end + 1;
-                    continue;
-                }
-            }
-        } else if character == '*' && next == Some('*') {
-            let closing = find_from(&chars, index + 2, |c, at| {
-                c == '*' && chars.get(at + 1) == Some(&'*')
-            });
-            if let Some(end) = closing {
-                if end > index + 2 {
-                    flush_literal(&mut literal, base, &mut segments);
-                    let inner = collect(&chars, index + 2, end);
-                    segments.extend(parse_inline(
-                        &inner,
-                        base.add_modifier(Modifier::BOLD),
-                        theme,
-                    ));
-                    index = end + 2;
-                    continue;
-                }
-            }
-        } else if character == '*' && next.is_some_and(|c| !c.is_whitespace() && c != '*') {
-            let closing = find_from(&chars, index + 1, |c, at| {
-                c == '*'
-                    && chars.get(at + 1) != Some(&'*')
-                    && chars
-                        .get(at.wrapping_sub(1))
-                        .is_some_and(|p| !p.is_whitespace())
-            });
-            if let Some(end) = closing {
-                flush_literal(&mut literal, base, &mut segments);
-                let inner = collect(&chars, index + 1, end);
-                segments.extend(parse_inline(
-                    &inner,
-                    base.add_modifier(Modifier::ITALIC),
-                    theme,
-                ));
-                index = end + 1;
-                continue;
-            }
-        }
-        literal.push(character);
-        index += 1;
-    }
-    flush_literal(&mut literal, base, &mut segments);
+    append_inline(text, base, theme, &mut segments);
     segments
 }
 
-fn find_from(chars: &[char], start: usize, matches: impl Fn(char, usize) -> bool) -> Option<usize> {
-    (start..chars.len()).find(|&at| match chars.get(at) {
-        Some(&c) => matches(c, at),
-        None => false,
-    })
-}
-
-fn collect(chars: &[char], start: usize, end: usize) -> String {
-    match chars.get(start..end) {
-        Some(slice) => slice.iter().collect(),
-        None => String::new(),
+/// Append nested styles directly into the same list, retaining unmatched markers in the literal.
+fn append_inline<'a>(
+    mut text: &'a str,
+    base: Style,
+    theme: &Theme,
+    segments: &mut Vec<(&'a str, Style)>,
+) {
+    let mut offset = 0;
+    while let Some(next) = text[offset..].find(['*', '`']) {
+        let start = offset + next;
+        // Even a rejected double marker can start another match at its second byte.
+        offset = start + 1;
+        let rest = &text[offset..];
+        let (marker, modifier) = if text[start..].starts_with('`') {
+            ("`", Modifier::empty())
+        } else if rest.starts_with('*') {
+            ("**", Modifier::BOLD)
+        } else if rest.starts_with(char::is_whitespace) {
+            continue;
+        } else {
+            ("*", Modifier::ITALIC)
+        };
+        let body = &text[start + marker.len()..];
+        let closing = if marker == "*" {
+            body.match_indices('*').map(|(at, _)| at).find(|&at| {
+                !body[at + 1..].starts_with('*') && !body[..at].ends_with(char::is_whitespace)
+            })
+        } else {
+            body.find(marker)
+        };
+        let Some(end) = closing.filter(|&end| end > 0) else {
+            continue;
+        };
+        if start > 0 {
+            segments.push((&text[..start], base));
+        }
+        let inner = &body[..end];
+        if marker == "`" {
+            segments.push((inner, base.patch(theme.code)));
+        } else {
+            append_inline(inner, base.add_modifier(modifier), theme, segments);
+        }
+        text = &body[end + marker.len()..];
+        offset = 0;
     }
-}
-
-fn flush_literal(literal: &mut String, style: Style, segments: &mut Vec<(String, Style)>) {
-    if !literal.is_empty() {
-        segments.push((std::mem::take(literal), style));
+    if !text.is_empty() {
+        segments.push((text, base));
     }
 }
 
@@ -276,43 +225,34 @@ fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     spans.push(Span::styled(text.to_string(), style));
 }
 
-#[derive(Default)]
-struct Word {
-    pieces: Vec<(String, Style)>,
-    width: usize,
-}
-
-fn split_words(segments: &[(String, Style)]) -> Vec<Word> {
-    let mut words = vec![Word::default()];
-    for (text, style) in segments {
-        for character in text.chars() {
-            if character == ' ' {
-                words.push(Word::default());
+/// Reuse one piece buffer and emit empty words for leading, repeated and trailing spaces.
+fn split_words(segments: &[(&str, Style)], mut emit: impl FnMut(&[(Cow<'_, str>, Style)])) {
+    let mut pieces: Vec<(Cow<'_, str>, Style)> = Vec::new();
+    for &(text, style) in segments {
+        for (index, piece) in text.split(' ').enumerate() {
+            if index > 0 {
+                emit(&pieces);
+                pieces.clear();
+            }
+            if piece.is_empty() {
                 continue;
             }
-            let Some(word) = words.last_mut() else {
-                continue;
-            };
-            match word.pieces.last_mut() {
-                Some((piece, piece_style)) if piece_style == style => piece.push(character),
-                _ => word.pieces.push((character.to_string(), *style)),
+            // A grapheme can cross adjacent runs with the same style.
+            match pieces.last_mut() {
+                Some((previous, last_style)) if *last_style == style => {
+                    previous.to_mut().push_str(piece)
+                }
+                _ => pieces.push((Cow::Borrowed(piece), style)),
             }
         }
     }
-    for word in &mut words {
-        word.width = word
-            .pieces
-            .iter()
-            .map(|(text, _)| display_width(text))
-            .sum();
-    }
-    words
+    emit(&pieces);
 }
 
 /// Word-wraps styled segments to `width` cells. Continuation lines get a
 /// hanging indent as wide as `prefix`, and styles survive line breaks.
 pub(crate) fn wrap_styled(
-    segments: &[(String, Style)],
+    segments: &[(&str, Style)],
     width: usize,
     prefix: &[Span<'static>],
     theme: &Theme,
@@ -323,31 +263,27 @@ pub(crate) fn wrap_styled(
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut current_width = 0usize;
     let mut first_word = true;
-    for word in split_words(segments) {
+    split_words(segments, |pieces| {
+        let word_width: usize = pieces.iter().map(|(text, _)| display_width(text)).sum();
         let separator = usize::from(!first_word);
         first_word = false;
-        if current_width + separator + word.width <= available {
-            if separator == 1 {
-                push_span(&mut current, " ", theme.text);
+        if current_width + separator + word_width > available {
+            if !current.is_empty() {
+                rows.push(std::mem::take(&mut current));
+                current_width = 0;
             }
-            for (text, style) in &word.pieces {
+        } else if separator == 1 {
+            push_span(&mut current, " ", theme.text);
+            current_width += 1;
+        }
+        if word_width <= available {
+            for (text, style) in pieces {
                 push_span(&mut current, text, *style);
             }
-            current_width += separator + word.width;
-            continue;
+            current_width += word_width;
+            return;
         }
-        if current_width > 0 || !current.is_empty() {
-            rows.push(std::mem::take(&mut current));
-            current_width = 0;
-        }
-        if word.width <= available {
-            for (text, style) in &word.pieces {
-                push_span(&mut current, text, *style);
-            }
-            current_width = word.width;
-            continue;
-        }
-        for (text, style) in &word.pieces {
+        for (text, style) in pieces {
             for grapheme in text.graphemes(true) {
                 let grapheme_width = display_width(grapheme);
                 if current_width > 0 && current_width + grapheme_width > available {
@@ -358,7 +294,7 @@ pub(crate) fn wrap_styled(
                 current_width += grapheme_width;
             }
         }
-    }
+    });
     rows.push(current);
     let hanging = Span::raw(" ".repeat(prefix_width));
     rows.into_iter()
@@ -440,6 +376,47 @@ mod tests {
     }
 
     #[test]
+    fn rules_require_three_or_more_identical_markers() {
+        for rule in ["- - -", "***  *", "_\u{2003}__"] {
+            assert!(is_horizontal_rule(rule));
+        }
+        for literal in ["", "  ", "--", "* - *", "___x", "==="] {
+            assert!(!is_horizontal_rule(literal));
+        }
+    }
+
+    #[test]
+    fn inline_slices_preserve_nested_styles_and_literal_code() {
+        let theme = theme();
+        let bold = theme.text.add_modifier(Modifier::BOLD);
+        assert_eq!(
+            parse_inline("é**日 *本* `*x*`**!", theme.text, &theme),
+            [
+                ("é", theme.text),
+                ("日 ", bold),
+                ("本", bold.add_modifier(Modifier::ITALIC)),
+                (" ", bold),
+                ("*x*", bold.patch(theme.code)),
+                ("!", theme.text),
+            ]
+        );
+    }
+
+    #[test]
+    fn wraps_mixed_styles_as_one_word_and_preserves_spaces() {
+        let theme = theme();
+        let segments = parse_inline(" a  b**日**c ", theme.text, &theme);
+        let lines = wrap_styled(&segments, 5, &[], &theme);
+        assert_eq!(
+            lines.iter().map(text_of).collect::<Vec<_>>(),
+            [" a ", "b日c "]
+        );
+        let segments = parse_inline("`👨‍``👩‍👧x`", theme.text, &theme);
+        let lines = wrap_styled(&segments, 2, &[], &theme);
+        assert_eq!(lines.iter().map(text_of).collect::<Vec<_>>(), ["👨‍👩‍👧", "x"]);
+    }
+
+    #[test]
     fn inline_spans_keep_styles_across_wraps() {
         let theme = theme();
         let segments = parse_inline(
@@ -447,7 +424,7 @@ mod tests {
             theme.text,
             &theme,
         );
-        let bold: Vec<&(String, Style)> = segments
+        let bold: Vec<&(&str, Style)> = segments
             .iter()
             .filter(|(_, style)| style.add_modifier.contains(Modifier::BOLD))
             .collect();
@@ -455,10 +432,10 @@ mod tests {
         assert_eq!(bold[0].0, "bold words here");
         assert!(segments
             .iter()
-            .any(|(text, style)| text == "code" && style.fg == theme.code.fg));
+            .any(|(text, style)| *text == "code" && style.fg == theme.code.fg));
         assert!(segments
             .iter()
-            .any(|(text, style)| text == "it" && style.add_modifier.contains(Modifier::ITALIC)));
+            .any(|(text, style)| *text == "it" && style.add_modifier.contains(Modifier::ITALIC)));
         let lines = wrap_styled(&segments, 12, &[], &theme);
         assert!(lines.len() > 1);
         let bold_spans = lines
@@ -476,7 +453,7 @@ mod tests {
     fn unmatched_markers_and_arithmetic_stay_literal() {
         let theme = theme();
         let segments = parse_inline("2 * 3 * 4 and **open", theme.text, &theme);
-        let joined: String = segments.iter().map(|(text, _)| text.as_str()).collect();
+        let joined: String = segments.iter().map(|(text, _)| *text).collect();
         assert_eq!(joined, "2 * 3 * 4 and **open");
     }
 }

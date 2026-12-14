@@ -30,8 +30,6 @@ crossterm = { workspace = true, optional = true }
 directories.workspace = true
 futures.workspace = true
 fs2.workspace = true
-flate2.workspace = true
-jsonwebtoken.workspace = true
 keyring.workspace = true
 ratatui = { workspace = true, optional = true }
 reqwest.workspace = true
@@ -39,13 +37,10 @@ ronin-agent-core = { path = "../../crates/ronin-agent-core" }
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
-self-replace.workspace = true
 sha2.workspace = true
-tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
@@ -53,10 +48,22 @@ unicode-segmentation = { workspace = true, optional = true }
 unicode-width = { workspace = true, optional = true }
 urlencoding.workspace = true
 uuid.workspace = true
+
+# The updater extracts .zip releases on Windows and .tar.gz releases elsewhere.
+[target.'cfg(windows)'.dependencies]
+self-replace.workspace = true
 zip.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+flate2.workspace = true
+tar.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Updater tests exercise both archive formats on every platform.
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

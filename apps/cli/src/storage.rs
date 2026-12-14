@@ -9,8 +9,9 @@ use serde_json::Value;
 use std::{
     env, fs,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -179,8 +180,12 @@ fn normalized_home(home: &Path) -> PathBuf {
     }
 }
 
+/// Whether `home` is the current user's real home directory. The user's own
+/// home is resolved and canonicalized once per process, since credential
+/// lookups ask this repeatedly.
 fn is_user_home(home: &Path) -> bool {
-    normalized_home(home) == normalized_home(&user_home_dir())
+    static USER_HOME: OnceLock<PathBuf> = OnceLock::new();
+    normalized_home(home) == *USER_HOME.get_or_init(|| normalized_home(&user_home_dir()))
 }
 
 /// Vault account for one `(home, api_url)` pair, so custom `home` directories
@@ -310,6 +315,128 @@ pub struct SessionActivity {
     pub detail: String,
     #[serde(default)]
     pub created_at: String,
+}
+
+/// Session metadata without the transcript, for listings that must not pay
+/// to deserialize every message. Field names and defaults match
+/// [`LocalSession`], so v1/v2 records read the same way.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub version: u8,
+    pub id: String,
+    pub cwd: String,
+    pub model: String,
+    pub cost_micro: u64,
+    pub rounds: u32,
+    pub state: SessionState,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub compaction_count: u32,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+/// Reads only a record's `version`; serde skips every other field without
+/// building a DOM. Any JSON value is accepted so a non-numeric version is
+/// reported as unsupported rather than corrupt.
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default)]
+    version: Option<Value>,
+}
+
+/// Schema version of the session record in `raw`, or `Corrupt` when `raw` is
+/// not valid JSON. A missing or non-numeric version reads as 0.
+fn session_version(id: &str, raw: &str) -> Result<u64, SessionError> {
+    match serde_json::from_str::<VersionProbe>(raw) {
+        Ok(probe) => match probe.version.as_ref().and_then(Value::as_u64) {
+            Some(version) => Ok(version),
+            None => Ok(0),
+        },
+        Err(error) => Err(SessionError::Corrupt(id.into(), error.to_string())),
+    }
+}
+
+/// Parses a supported (v1-v3) session record, migrating v1/v2 to v3.
+fn parse_session_str(id: &str, raw: &str) -> Result<LocalSession, SessionError> {
+    let version = match session_version(id, raw) {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
+    parse_supported_session(id, raw, version)
+}
+
+fn parse_supported_session(
+    id: &str,
+    raw: &str,
+    version: u64,
+) -> Result<LocalSession, SessionError> {
+    if !matches!(version, 1..=3) {
+        return Err(SessionError::Version(id.into(), version));
+    }
+    let mut session = match serde_json::from_str::<LocalSession>(raw) {
+        Ok(session) => session,
+        Err(error) => return Err(SessionError::Corrupt(id.into(), error.to_string())),
+    };
+    if version <= 2 {
+        session.version = 3;
+        session.compaction_count = 0;
+        if session.model_history.is_empty() {
+            session.model_history = vec![session.model.clone()]
+        }
+    }
+    Ok(session)
+}
+
+/// Like [`parse_session_str`], but reads only the listing metadata.
+fn parse_summary_str(id: &str, raw: &str) -> Result<SessionSummary, SessionError> {
+    let version = match session_version(id, raw) {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
+    if !matches!(version, 1..=3) {
+        return Err(SessionError::Version(id.into(), version));
+    }
+    let mut summary = match serde_json::from_str::<SessionSummary>(raw) {
+        Ok(summary) => summary,
+        Err(error) => return Err(SessionError::Corrupt(id.into(), error.to_string())),
+    };
+    if version <= 2 {
+        summary.version = 3;
+        summary.compaction_count = 0;
+    }
+    Ok(summary)
+}
+
+/// Summaries of every readable session record in `dir`, keyed by file stem,
+/// newest first, optionally limited to sessions for `cwd`.
+fn summaries_in(dir: &Path, cwd: Option<&Path>) -> Vec<(String, SessionSummary)> {
+    let cwd = cwd.map(|path| path.to_string_lossy());
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !is_json_record(&entry) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(summary) = parse_summary_str(id, &raw) else {
+            continue;
+        };
+        if cwd.as_ref().is_none_or(|cwd| summary.cwd == *cwd) {
+            out.push((id.to_string(), summary));
+        }
+    }
+    out.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,29 +614,17 @@ impl SessionStore {
         self.save(&session)
     }
     pub fn load(&self, id: &str) -> Result<LocalSession, SessionError> {
-        let raw = fs::read_to_string(self.path(id)?).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                SessionError::NotFound(id.into())
-            } else {
-                SessionError::Io(e)
+        let path = match self.path(id) {
+            Ok(path) => path,
+            Err(error) => return Err(error),
+        };
+        match fs::read_to_string(path) {
+            Ok(raw) => parse_session_str(id, &raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(SessionError::NotFound(id.into()))
             }
-        })?;
-        let value: Value = serde_json::from_str(&raw)
-            .map_err(|e| SessionError::Corrupt(id.into(), e.to_string()))?;
-        let version = value.get("version").and_then(Value::as_u64).unwrap_or(0);
-        if !matches!(version, 1..=3) {
-            return Err(SessionError::Version(id.into(), version));
+            Err(error) => Err(SessionError::Io(error)),
         }
-        let mut session: LocalSession = serde_json::from_value(value)
-            .map_err(|e| SessionError::Corrupt(id.into(), e.to_string()))?;
-        if version <= 2 {
-            session.version = 3;
-            session.compaction_count = 0;
-            if session.model_history.is_empty() {
-                session.model_history = vec![session.model.clone()]
-            }
-        }
-        Ok(session)
     }
     pub fn save(&self, value: &LocalSession) -> Result<LocalSession, SessionError> {
         let mut next = value.clone();
@@ -524,9 +639,7 @@ impl SessionStore {
             Ok(path) => path,
             Err(error) => return Err(error),
         };
-        if let Err(error) = secure_dir(&self.dir()) {
-            return Err(SessionError::Io(error));
-        }
+        // `atomic_json` secures the sessions directory itself.
         if let Err(error) = atomic_json(&path, &next) {
             return Err(SessionError::Io(error));
         }
@@ -555,8 +668,43 @@ impl SessionStore {
             .filter(|session| session.archived_at.is_none())
             .collect()
     }
+    /// Newest non-archived session for `cwd`. Only the winning record's
+    /// transcript is deserialized; a record whose metadata reads but whose
+    /// full body does not is skipped, matching [`Self::list`].
     pub fn latest(&self, cwd: &Path) -> Option<LocalSession> {
-        self.list(Some(cwd)).into_iter().next()
+        summaries_in(&self.dir(), Some(cwd))
+            .into_iter()
+            .filter(|(_, summary)| summary.archived_at.is_none())
+            .find_map(|(id, _)| self.load(&id).ok())
+    }
+
+    /// Metadata for every session (archived included), newest first.
+    pub fn list_all_summaries(&self, cwd: Option<&Path>) -> Vec<SessionSummary> {
+        summaries_in(&self.dir(), cwd)
+            .into_iter()
+            .map(|(_, summary)| summary)
+            .collect()
+    }
+
+    /// Metadata for non-archived sessions, newest first.
+    pub fn list_summaries(&self, cwd: Option<&Path>) -> Vec<SessionSummary> {
+        self.list_all_summaries(cwd)
+            .into_iter()
+            .filter(|summary| summary.archived_at.is_none())
+            .collect()
+    }
+
+    /// Metadata for trashed sessions, newest first.
+    pub fn list_trash_summaries(&self, cwd: Option<&Path>) -> Vec<SessionSummary> {
+        summaries_in(&self.trash_dir(), cwd)
+            .into_iter()
+            .map(|(_, summary)| summary)
+            .collect()
+    }
+
+    /// Metadata for the newest non-archived session for `cwd`.
+    pub fn latest_summary(&self, cwd: &Path) -> Option<SessionSummary> {
+        self.list_summaries(Some(cwd)).into_iter().next()
     }
 
     fn trash_dir(&self) -> PathBuf {
@@ -701,8 +849,8 @@ impl SessionStore {
                     continue;
                 }
             };
-            let value: Value = match serde_json::from_str(&raw) {
-                Ok(value) => value,
+            let version = match session_version(&id, &raw) {
+                Ok(version) => version,
                 Err(error) => {
                     let _ = secure_dir(&self.quarantine_dir());
                     let target = self.quarantine_dir().join(format!(
@@ -719,15 +867,12 @@ impl SessionStore {
                     continue;
                 }
             };
-            let version = match value.get("version").and_then(Value::as_u64) {
-                Some(version) => version,
-                None => 0,
-            };
             if version > 3 {
                 entries.push(SessionScanEntry::Unsupported { id, version });
                 continue;
             }
-            match self.load(&id) {
+            // Parse the bytes already read instead of re-reading via `load`.
+            match parse_supported_session(&id, &raw, version) {
                 Ok(session) if cwd.is_none_or(|path| session.cwd == path.to_string_lossy()) => {
                     entries.push(SessionScanEntry::Session(Box::new(session)))
                 }
@@ -848,28 +993,64 @@ impl SessionStore {
 
 const MAX_ACTIVITY_ENTRIES: usize = 500;
 
-fn secure_dir(path: &Path) -> Result<(), std::io::Error> {
-    fs::create_dir_all(path)?;
+/// Creates `path` (and parents) and restricts it to the owner (`0o700`).
+pub(crate) fn secure_dir(path: &Path) -> Result<(), std::io::Error> {
+    if let Err(error) = fs::create_dir_all(path) {
+        return Err(error);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?
+        if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+            return Err(error);
+        }
     }
     Ok(())
 }
-fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), std::io::Error> {
-    secure_dir(path.parent().unwrap())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    tmp.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
-    tmp.write_all(b"\n")?;
+
+/// Atomically replaces `path` with compact JSON for `value` plus a trailing
+/// newline. The file is owner-only (`0o600`) before any data is written, and
+/// its parent directory is created with [`secure_dir`].
+///
+/// Errors if `path` has no parent, or on any I/O or serialization failure;
+/// the previous file is left untouched in that case.
+pub(crate) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), std::io::Error> {
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::other("atomic write target has no parent"));
+    };
+    if let Err(error) = secure_dir(parent) {
+        return Err(error);
+    }
+    let mut tmp = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(tmp) => tmp,
+        Err(error) => return Err(error),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?
+        if let Err(error) = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+        {
+            return Err(error);
+        }
     }
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        if let Err(error) = serde_json::to_writer(&mut writer, value) {
+            return Err(std::io::Error::from(error));
+        }
+        if let Err(error) = writer.write_all(b"\n") {
+            return Err(error);
+        }
+        if let Err(error) = writer.flush() {
+            return Err(error);
+        }
+    }
+    match tmp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.error),
+    }
 }
 
 #[cfg(test)]
@@ -1226,6 +1407,230 @@ mod tests {
             legacy_keychain_account(api)
         );
         assert!(!is_user_home(first.path()));
+    }
+
+    fn read_record(path: &Path) -> Value {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) => panic!("read {}: {error}", path.display()),
+        };
+        match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => panic!("parse {}: {error}", path.display()),
+        }
+    }
+
+    /// Rewrites a stored record through `edit`, bypassing `save`.
+    fn edit_record(store: &SessionStore, id: &str, edit: impl FnOnce(&mut Value)) {
+        let path = match store.path(id) {
+            Ok(path) => path,
+            Err(error) => panic!("path: {error}"),
+        };
+        let mut value = read_record(&path);
+        edit(&mut value);
+        let raw = match serde_json::to_string(&value) {
+            Ok(raw) => raw,
+            Err(error) => panic!("serialize: {error}"),
+        };
+        assert!(fs::write(&path, raw).is_ok());
+    }
+
+    fn set_field(value: &mut Value, key: &str, field: Value) {
+        match value.as_object_mut() {
+            Some(object) => {
+                object.insert(key.into(), field);
+            }
+            None => panic!("record is not an object"),
+        }
+    }
+
+    fn downgrade_to_v1(value: &mut Value) {
+        set_field(value, "version", 1.into());
+        match value.as_object_mut() {
+            Some(object) => {
+                object.remove("compactionCount");
+                object.remove("modelHistory");
+            }
+            None => panic!("record is not an object"),
+        }
+    }
+
+    #[test]
+    fn saved_records_are_compact_and_owner_only() {
+        let home = temp_dir();
+        let store = SessionStore::new(home.path());
+        let session = create_session(&store, home.path());
+        let path = match store.path(&session.id) {
+            Ok(path) => path,
+            Err(error) => panic!("path: {error}"),
+        };
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => panic!("read: {error}"),
+        };
+        assert!(raw.ends_with('\n'));
+        assert_eq!(raw.matches('\n').count(), 1, "record is not compact: {raw}");
+        assert!(matches!(store.load(&session.id), Ok(loaded) if loaded.id == session.id));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match fs::metadata(&path) {
+                Ok(metadata) => assert_eq!(metadata.permissions().mode() & 0o777, 0o600),
+                Err(error) => panic!("metadata: {error}"),
+            }
+            match fs::metadata(store.dir()) {
+                Ok(metadata) => assert_eq!(metadata.permissions().mode() & 0o777, 0o700),
+                Err(error) => panic!("metadata: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn load_reports_corrupt_and_unsupported_records() {
+        let home = temp_dir();
+        let store = SessionStore::new(home.path());
+        assert!(secure_dir(&store.dir()).is_ok());
+        assert!(fs::write(store.dir().join("broken.json"), "{\"version\":3,").is_ok());
+        assert!(fs::write(store.dir().join("future.json"), r#"{"version":4}"#).is_ok());
+        assert!(fs::write(store.dir().join("unversioned.json"), "{}").is_ok());
+        assert!(fs::write(store.dir().join("textual.json"), r#"{"version":"3"}"#).is_ok());
+        assert!(matches!(
+            store.load("broken"),
+            Err(SessionError::Corrupt(..))
+        ));
+        assert!(matches!(
+            store.load("future"),
+            Err(SessionError::Version(_, 4))
+        ));
+        assert!(matches!(
+            store.load("unversioned"),
+            Err(SessionError::Version(_, 0))
+        ));
+        assert!(matches!(
+            store.load("textual"),
+            Err(SessionError::Version(_, 0))
+        ));
+        assert!(matches!(
+            store.load("missing"),
+            Err(SessionError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn summaries_migrate_old_records_and_skip_transcripts() {
+        let home = temp_dir();
+        let workspace = temp_dir();
+        let store = SessionStore::new(home.path());
+        let legacy = create_session(&store, workspace.path());
+        let archived = create_session(&store, workspace.path());
+        let elsewhere = create_session(&store, home.path());
+        edit_record(&store, &legacy.id, |value| {
+            downgrade_to_v1(value);
+            set_field(value, "compactionCount", 7.into());
+            set_field(value, "updatedAt", "2030-01-01T00:00:00Z".into());
+        });
+        assert!(store.set_archived(&archived.id, true).is_ok());
+        let all = store.list_all_summaries(Some(workspace.path()));
+        assert_eq!(all.len(), 2);
+        // Newest first; v1 records read as migrated v3 metadata.
+        match all.first() {
+            Some(first) => {
+                assert_eq!(first.id, legacy.id);
+                assert_eq!(first.version, 3);
+                assert_eq!(first.compaction_count, 0);
+            }
+            None => panic!("missing summaries"),
+        }
+        let active = store.list_summaries(Some(workspace.path()));
+        assert_eq!(active.len(), 1);
+        assert_eq!(store.list_all_summaries(None).len(), 3);
+        match store.latest_summary(workspace.path()) {
+            Some(summary) => assert_eq!(summary.id, legacy.id),
+            None => panic!("missing latest summary"),
+        }
+        assert!(store.trash(&elsewhere.id).is_ok());
+        let trashed = store.list_trash_summaries(None);
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(
+            trashed.first().map(|summary| summary.id.as_str()),
+            Some(elsewhere.id.as_str())
+        );
+        assert!(store
+            .list_trash_summaries(Some(workspace.path()))
+            .is_empty());
+    }
+
+    #[test]
+    fn latest_loads_the_newest_readable_session_only() {
+        let home = temp_dir();
+        let workspace = temp_dir();
+        let store = SessionStore::new(home.path());
+        let older = create_session(&store, workspace.path());
+        let newer = create_session(&store, workspace.path());
+        edit_record(&store, &older.id, |value| {
+            set_field(value, "updatedAt", "2030-01-01T00:00:00Z".into());
+        });
+        edit_record(&store, &newer.id, |value| {
+            set_field(value, "updatedAt", "2031-01-01T00:00:00Z".into());
+        });
+        // The older transcript is unreadable, but only metadata is needed to
+        // rank it, and only the winner's transcript is loaded.
+        edit_record(&store, &older.id, |value| {
+            set_field(value, "messages", 5.into());
+        });
+        assert_eq!(store.list_all_summaries(None).len(), 2);
+        assert_eq!(store.list_all(None).len(), 1);
+        match store.latest(workspace.path()) {
+            Some(session) => assert_eq!(session.id, newer.id),
+            None => panic!("missing latest session"),
+        }
+        // A newest record with a broken transcript falls back to the next one.
+        edit_record(&store, &newer.id, |value| {
+            set_field(value, "messages", 5.into());
+        });
+        edit_record(&store, &older.id, |value| {
+            set_field(value, "messages", Value::Array(vec![]));
+        });
+        match store.latest(workspace.path()) {
+            Some(session) => assert_eq!(session.id, older.id),
+            None => panic!("missing fallback session"),
+        }
+        assert!(store.latest(home.path()).is_none());
+    }
+
+    #[test]
+    fn scan_migrates_old_records_and_keeps_unversioned_ones_in_place() {
+        let home = temp_dir();
+        let workspace = temp_dir();
+        let store = SessionStore::new(home.path());
+        let legacy = create_session(&store, workspace.path());
+        let other = create_session(&store, home.path());
+        edit_record(&store, &legacy.id, downgrade_to_v1);
+        assert!(fs::write(store.dir().join("unversioned.json"), "{}").is_ok());
+        let scan = store.scan(Some(workspace.path()));
+        assert_eq!(scan.len(), 2);
+        let migrated = scan.iter().find_map(|entry| match entry {
+            SessionScanEntry::Session(session) => Some(session),
+            _ => None,
+        });
+        match migrated {
+            Some(session) => {
+                assert_eq!(session.id, legacy.id);
+                assert_eq!(session.version, 3);
+                assert_eq!(session.model_history, vec!["openai/test".to_string()]);
+            }
+            None => panic!("missing migrated session"),
+        }
+        assert!(scan.iter().any(|entry| matches!(
+            entry,
+            SessionScanEntry::Quarantined { id, .. } if id == "unversioned"
+        )));
+        // Valid JSON with an unsupported shape is reported, not moved.
+        assert!(store.dir().join("unversioned.json").exists());
+        assert!(!scan.iter().any(|entry| matches!(
+            entry,
+            SessionScanEntry::Session(session) if session.id == other.id
+        )));
     }
 
     #[test]

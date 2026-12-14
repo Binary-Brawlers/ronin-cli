@@ -65,6 +65,22 @@ impl ClientIdentity {
         }
         headers
     }
+
+    /// The identity headers as a reusable map for the client's default
+    /// headers. Values that are not valid header text are skipped.
+    fn header_map(&self) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in self.headers() {
+            let name = match reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+            if let Ok(value) = reqwest::header::HeaderValue::from_str(&value) {
+                map.insert(name, value);
+            }
+        }
+        map
+    }
 }
 
 #[derive(Debug, Error, Clone)]
@@ -93,10 +109,10 @@ type ModelCache = Arc<tokio::sync::RwLock<Option<(Instant, Vec<ModelSummary>)>>>
 #[derive(Clone)]
 pub struct RoninApiClient {
     base: String,
+    /// One client (and connection pool) for JSON calls and SSE streams, so a
+    /// stream reuses the connection its completion request opened.
     http: Client,
-    stream_http: Client,
     headers: Arc<dyn HeaderProvider>,
-    identity: ClientIdentity,
     harnesses: Option<Arc<HarnessRegistry>>,
     harness_context: Option<HarnessContext>,
     hosted_enabled: bool,
@@ -125,18 +141,15 @@ impl RoninApiClient {
     ) -> Self {
         Self {
             base: base.into().trim_end_matches('/').into(),
+            // No client-wide total timeout: streams may run indefinitely.
+            // JSON calls set `REQUEST_TIMEOUT` per request instead.
             http: build_client(
                 Client::builder()
                     .connect_timeout(CONNECT_TIMEOUT)
-                    .timeout(REQUEST_TIMEOUT),
-            ),
-            stream_http: build_client(
-                Client::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .read_timeout(STREAM_IDLE_TIMEOUT),
+                    .read_timeout(STREAM_IDLE_TIMEOUT)
+                    .default_headers(identity.header_map()),
             ),
             headers,
-            identity,
             harnesses: None,
             harness_context: None,
             hosted_enabled: true,
@@ -173,12 +186,14 @@ impl RoninApiClient {
             harnesses.clear_native_sessions(ronin_session_id);
         }
     }
+    /// Adds the provider's (auth) headers; identity headers are client defaults.
     async fn apply(&self, b: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, ApiError> {
         let mut b = b;
-        for (k, v) in self.identity.headers() {
-            b = b.header(k, v)
-        }
-        for (k, v) in self.headers.headers().await? {
+        let headers = match self.headers.headers().await {
+            Ok(headers) => headers,
+            Err(error) => return Err(error),
+        };
+        for (k, v) in headers {
             b = b.header(k, v)
         }
         Ok(b)
@@ -192,16 +207,27 @@ impl RoninApiClient {
         let mut b = self
             .http
             .request(method, format!("{}{path}", self.base))
+            .timeout(REQUEST_TIMEOUT)
             .header("content-type", "application/json");
         if let Some(v) = body {
             b = b.json(v)
         }
-        let response = self.apply(b).await?.send().await.map_err(network)?;
-        decode(response).await
+        let builder = match self.apply(b).await {
+            Ok(builder) => builder,
+            Err(error) => return Err(error),
+        };
+        match builder.send().await {
+            Ok(response) => decode(response).await,
+            Err(error) => Err(network(error)),
+        }
     }
     pub async fn health(&self) -> bool {
         match self
-            .apply(self.http.get(format!("{}/health", self.base)))
+            .apply(
+                self.http
+                    .get(format!("{}/health", self.base))
+                    .timeout(REQUEST_TIMEOUT),
+            )
             .await
         {
             Ok(v) => v.send().await.is_ok_and(|r| r.status().is_success()),
@@ -228,6 +254,45 @@ impl RoninApiClient {
         result
     }
 
+    /// Looks up one model without building the full catalog when possible.
+    ///
+    /// A fresh cached catalog answers directly. Otherwise a native-harness
+    /// model (`codex/…`, `claude/…`, `opencode/…`) probes only its own
+    /// harness, and a hosted model fetches only the hosted `/models` list
+    /// without starting any local harness. Partial results never populate the
+    /// shared cache, so [`Self::models`] always returns a full catalog.
+    ///
+    /// Returns `Ok(None)` when the model is not offered. Errors when the
+    /// hosted catalog cannot be fetched, or a hosted model is requested while
+    /// hosted access is disabled.
+    pub async fn resolve_model(&self, model_id: &str) -> Result<Option<ModelSummary>, ApiError> {
+        if let Some((fetched_at, models)) = self.models_cache.read().await.as_ref() {
+            if fetched_at.elapsed() < MODEL_CACHE_TTL {
+                return Ok(models
+                    .iter()
+                    .find(|model| model.model_id == model_id)
+                    .cloned());
+            }
+        }
+        if HarnessRegistry::handles_model(model_id) {
+            let models = match &self.harnesses {
+                Some(harnesses) => harnesses.models_for_model(model_id).await,
+                None => vec![],
+            };
+            return Ok(models.into_iter().find(|model| model.model_id == model_id));
+        }
+        if !self.hosted_enabled {
+            return Err(credentials_missing());
+        }
+        match self
+            .json::<Vec<ModelSummary>>("/models", reqwest::Method::GET, None::<&()>)
+            .await
+        {
+            Ok(models) => Ok(models.into_iter().find(|model| model.model_id == model_id)),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn fetch_models(&self) -> Result<Vec<ModelSummary>, ApiError> {
         let external = async {
             match &self.harnesses {
@@ -238,11 +303,7 @@ impl RoninApiClient {
         if !self.hosted_enabled {
             let external = external.await;
             if external.is_empty() {
-                return Err(ApiError {
-                    status: 401,
-                    code: "credentials_missing".into(),
-                    message: "Log in to Ronin or authenticate a local provider.".into(),
-                });
+                return Err(credentials_missing());
             }
             return Ok(external);
         }
@@ -319,7 +380,7 @@ impl RoninApiClient {
                 let builder = tokio::select! {
                     _ = cancel.cancelled() => return,
                     builder = client.apply(
-                        client.stream_http.get(url).header("accept", "text/event-stream"),
+                        client.http.get(url).header("accept", "text/event-stream"),
                     ) => builder,
                 };
                 let builder = match builder {
@@ -501,6 +562,13 @@ async fn response_error(r: Response) -> ApiError {
         message,
     }
 }
+fn credentials_missing() -> ApiError {
+    ApiError {
+        status: 401,
+        code: "credentials_missing".into(),
+        message: "Log in to Ronin or authenticate a local provider.".into(),
+    }
+}
 fn network(e: reqwest::Error) -> ApiError {
     ApiError {
         status: 0,
@@ -533,34 +601,54 @@ struct SseFrame {
 #[derive(Debug, Default)]
 struct SseDecoder {
     buffer: Vec<u8>,
+    /// Offset in `buffer` where the separator search resumes; earlier bytes
+    /// are known not to start a separator.
+    scanned: usize,
 }
+
+/// Longest separator (`\r\n\r\n`) minus one: how far a separator that
+/// straddles two chunks can reach back into bytes already scanned.
+const SEPARATOR_OVERLAP: usize = 3;
 
 impl SseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
         self.buffer.extend_from_slice(bytes);
         let mut frames = Vec::new();
-        while let Some((end, separator_len)) = frame_boundary(&self.buffer) {
-            let frame = self.buffer[..end].to_vec();
-            self.buffer.drain(..end + separator_len);
-            frames.push(parse_sse_frame(&String::from_utf8_lossy(&frame)));
+        let mut start = 0;
+        let mut search_from = self.scanned;
+        // Decode every complete frame in place, then drop them all at once.
+        while let Some((end, separator_len)) = frame_boundary(&self.buffer, search_from) {
+            if let Some(frame) = self.buffer.get(start..end) {
+                frames.push(parse_sse_frame(&String::from_utf8_lossy(frame)));
+            }
+            start = end + separator_len;
+            search_from = start;
         }
+        if start >= self.buffer.len() {
+            self.buffer.clear();
+        } else if start > 0 {
+            self.buffer.drain(..start);
+        }
+        self.scanned = self.buffer.len().saturating_sub(SEPARATOR_OVERLAP);
         frames
     }
 }
 
-/// Position and length of the earliest frame separator in `buffer`.
-fn frame_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
-    let find = |needle: &[u8]| {
-        buffer
-            .windows(needle.len())
-            .position(|window| window == needle)
-    };
-    match (find(b"\n\n"), find(b"\r\n\r\n")) {
-        (Some(lf), Some(crlf)) if crlf < lf => Some((crlf, 4)),
-        (Some(lf), _) => Some((lf, 2)),
-        (None, Some(crlf)) => Some((crlf, 4)),
-        (None, None) => None,
+/// Position and length of the earliest frame separator in `buffer` that
+/// starts at or after `from`, found in a single pass.
+fn frame_boundary(buffer: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut index = from;
+    while let Some(byte) = buffer.get(index) {
+        match byte {
+            b'\n' if buffer.get(index + 1) == Some(&b'\n') => return Some((index, 2)),
+            b'\r' if buffer.get(index + 1..index + 4) == Some(&b"\n\r\n"[..]) => {
+                return Some((index, 4))
+            }
+            _ => {}
+        }
+        index += 1;
     }
+    None
 }
 
 /// Per the SSE spec, a single leading space after the field colon is dropped.
@@ -662,6 +750,141 @@ mod tests {
         assert_eq!(frame.data.as_deref(), Some(" indented\nno-space\n"));
         assert_eq!(frame.id, None);
         assert_eq!(parse_sse_frame(": keepalive"), SseFrame::default());
+    }
+
+    #[test]
+    fn one_chunk_with_many_frames_and_a_split_separator() {
+        let mut decoder = SseDecoder::default();
+        let frames = decoder.push(b"data: a\n\ndata: b\r\n\r\nid: 3\ndata: c\r");
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.data.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("a"), Some("b")]
+        );
+        // The CRLF separator arrives one byte at a time.
+        assert!(decoder.push(b"\n").is_empty());
+        assert!(decoder.push(b"\r").is_empty());
+        assert_eq!(
+            decoder.push(b"\n"),
+            vec![SseFrame {
+                id: Some("3".into()),
+                data: Some("c".into())
+            }]
+        );
+        assert!(decoder.buffer.is_empty());
+        // An LF separator split across chunks, after a long scanned prefix.
+        let long = format!("data: {}\n", "x".repeat(64));
+        assert!(decoder.push(long.as_bytes()).is_empty());
+        let frames = decoder.push(b"\ndata: tail");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames.first().and_then(|frame| frame.data.as_deref()),
+            Some("x".repeat(64).as_str())
+        );
+        assert_eq!(decoder.buffer, b"data: tail");
+    }
+
+    /// Serves `body` to every request, counting requests and keeping the
+    /// last request's text.
+    fn serve_json(body: String) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<String>>) {
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) => panic!("bind: {error}"),
+        };
+        let address = match listener.local_addr() {
+            Ok(address) => address,
+            Err(error) => panic!("address: {error}"),
+        };
+        let requests = Arc::new(AtomicUsize::new(0));
+        let last_request = Arc::new(std::sync::Mutex::new(String::new()));
+        let (server_requests, server_last) = (requests.clone(), last_request.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 4096];
+                let read = match stream.read(&mut request) {
+                    Ok(read) => read,
+                    Err(_) => 0,
+                };
+                if let (Ok(mut last), Some(bytes)) = (server_last.lock(), request.get(..read)) {
+                    *last = String::from_utf8_lossy(bytes).into_owned();
+                }
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        (format!("http://{address}"), requests, last_request)
+    }
+
+    fn hosted_catalog() -> String {
+        serde_json::json!([{
+            "modelId": "openai/test",
+            "displayName": "Test",
+            "category": "General",
+            "supportsTools": true,
+            "contextWindow": 1000
+        }])
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn resolve_model_queries_only_the_owning_source() {
+        let (base, requests, last_request) = serve_json(hosted_catalog());
+        let client = test_client(base);
+        match client.resolve_model("openai/test").await {
+            Ok(Some(model)) => assert_eq!(model.display_name, "Test"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        // Identity headers are sent as client defaults.
+        match last_request.lock() {
+            Ok(request) => assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-ronin-client-surface: cli"),
+                "{request}"
+            ),
+            Err(_) => panic!("request lock poisoned"),
+        }
+        assert!(matches!(
+            client.resolve_model("openai/missing").await,
+            Ok(None)
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Native-harness ids never reach the hosted API.
+        assert!(matches!(
+            client.resolve_model("claude/sonnet").await,
+            Ok(None)
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Partial lookups never populate the shared full-catalog cache.
+        assert!(client.models_cache.read().await.is_none());
+        let offline = test_client("http://127.0.0.1:9".into()).with_hosted_enabled(false);
+        assert!(matches!(
+            offline.resolve_model("openai/test").await,
+            Err(error) if error.code == "credentials_missing"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_model_uses_a_fresh_catalog_without_requests() {
+        let (base, requests, _) = serve_json(hosted_catalog());
+        let client = test_client(base);
+        assert!(client.models().await.is_ok());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            client.resolve_model("openai/test").await,
+            Ok(Some(_))
+        ));
+        assert!(matches!(client.resolve_model("codex/gpt").await, Ok(None)));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     fn test_client(base: String) -> RoninApiClient {

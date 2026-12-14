@@ -136,8 +136,11 @@ pub async fn run_agent_loop(
     let tool_map: std::collections::HashMap<String, DynTool> = options
         .tools
         .iter()
-        .map(|t| (t.definition().name.clone(), t.clone()))
+        .map(|t| (t.name().into_owned(), t.clone()))
         .collect();
+    // Tool schemas are fixed for the whole run, so build them once rather than every round.
+    let tool_definitions: Vec<AgentToolDefinition> =
+        options.tools.iter().map(|t| t.definition()).collect();
     execute_pending(
         &options,
         &tool_map,
@@ -159,7 +162,7 @@ pub async fn run_agent_loop(
                 cost,
                 last_usage,
                 context_percent,
-                sources.clone(),
+                sources,
                 AgentStopReason::Aborted,
             ));
         }
@@ -175,7 +178,7 @@ pub async fn run_agent_loop(
                 cost,
                 last_usage,
                 context_percent,
-                sources.clone(),
+                sources,
                 AgentStopReason::BudgetExhausted,
             ));
         }
@@ -191,20 +194,21 @@ pub async fn run_agent_loop(
             context_percent,
             None,
         );
-        let request = AgentCompletionRequest {
-            model: options.model.clone(),
-            messages: messages.clone(),
-            tools: options.tools.iter().map(|t| t.definition()).collect(),
-            web_search: options.web_search.then_some(true),
-            session_id: options.session_id.clone(),
-            cache_control: options.cache_control.then(CacheControl::default),
-            max_output_tokens: options.max_output_tokens,
-            max_cost_micro: remaining_cost_micro,
-            temperature: options.temperature,
-        };
         let completion = if let Some(id) = resume.take() {
             options.client.resume_completion(&id, &options.cancel).await
         } else {
+            // Only a fresh generation needs the request, so resumes skip cloning the history.
+            let request = AgentCompletionRequest {
+                model: options.model.clone(),
+                messages: messages.clone(),
+                tools: tool_definitions.clone(),
+                web_search: options.web_search.then_some(true),
+                session_id: options.session_id.clone(),
+                cache_control: options.cache_control.then(CacheControl::default),
+                max_output_tokens: options.max_output_tokens,
+                max_cost_micro: remaining_cost_micro,
+                temperature: options.temperature,
+            };
             options
                 .client
                 .create_completion(request, &options.cancel)
@@ -320,8 +324,9 @@ pub async fn run_agent_loop(
             }
         }
         drop(stop_task);
+        // `final_text` reuses its buffer; the text itself moves into the assistant message.
         if !text.is_empty() {
-            final_text = text.clone();
+            final_text.clone_from(&text);
         }
         let stop_reason = if options.cancel.is_cancelled() {
             Some(AgentStopReason::Aborted)
@@ -462,10 +467,13 @@ async fn execute_call(
             return "Permission denied for this tool call. Ask before retrying, or take another approach.".into();
         }
     }
-    emit(
-        options,
-        AgentLoopEvent::ToolStart(call.name.clone(), call.arguments.clone(), call.id.clone()),
-    );
+    if let Some(on_event) = &options.on_event {
+        on_event(AgentLoopEvent::ToolStart(
+            call.name.clone(),
+            call.arguments.clone(),
+            call.id.clone(),
+        ));
+    }
     let started = std::time::Instant::now();
     // Permission prompts and ToolStart callbacks can cancel the current call.
     let result = if options.cancel.is_cancelled() {
@@ -473,17 +481,18 @@ async fn execute_call(
     } else {
         tool.execute(&args, &options.cancel).await
     };
-    emit(
-        options,
-        AgentLoopEvent::ToolEnd(
+    if let Some(on_event) = &options.on_event {
+        // The metadata is not needed after this event, so move it instead of cloning
+        // potentially large file snapshots and captured output.
+        on_event(AgentLoopEvent::ToolEnd(
             call.name.clone(),
             result.result.clone(),
             result.is_error,
             call.id.clone(),
             started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-            result.metadata.clone(),
-        ),
-    );
+            result.metadata,
+        ));
+    }
     result.result
 }
 

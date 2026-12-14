@@ -1,17 +1,19 @@
+#[cfg(any(not(windows), test))]
 use flate2::read::GzDecoder;
 use futures::StreamExt;
 use reqwest::Client;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Cursor, Read, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use thiserror::Error;
+#[cfg(any(windows, test))]
 use zip::ZipArchive;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,6 +21,8 @@ const RELEASE_API: &str = "https://api.github.com/repos/Binary-Brawlers/ronin-cl
 const MAX_ARCHIVE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
+/// Last release check, relative to the user's home directory.
+const UPDATE_CHECK_CACHE: &str = ".ronin/update-check.json";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
@@ -60,29 +64,75 @@ struct ReleaseAsset {
     browser_download_url: String,
 }
 
+/// On-disk record of the last successful release check.
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedUpdateCheck {
+    checked_at_unix_secs: u64,
+    latest_version: String,
+}
+
 pub async fn update() -> Result<UpdateOutcome, UpdateError> {
-    let target = platform_target(std::env::consts::OS, std::env::consts::ARCH)?;
+    let target = match platform_target(std::env::consts::OS, std::env::consts::ARCH) {
+        Ok(target) => target,
+        Err(error) => return Err(error),
+    };
     let archive_name = archive_name(std::env::consts::OS, target);
-    let current = current_version()?;
-    let client = release_client()?;
-    let release = latest_release(&client).await?;
-    let latest = release_version(&release.tag_name)?;
+    let current = match current_version() {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
+    let client = match release_client() {
+        Ok(client) => client,
+        Err(error) => return Err(error),
+    };
+    let release = match latest_release(&client).await {
+        Ok(release) => release,
+        Err(error) => return Err(error),
+    };
+    let latest = match release_version(&release.tag_name) {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
     if latest <= current {
         return Ok(UpdateOutcome::Current { version: current });
     }
 
-    let archive_url = asset_url(&release, &archive_name)?;
-    let checksum_url = asset_url(&release, "SHA256SUMS")?;
-    let archive = download(&client, archive_url, MAX_ARCHIVE_BYTES).await?;
-    let manifest = download(&client, checksum_url, MAX_CHECKSUM_BYTES).await?;
-    let expected = checksum_for(&manifest, &archive_name)?;
+    let archive_url = match asset_url(&release, &archive_name) {
+        Ok(url) => url,
+        Err(error) => return Err(error),
+    };
+    let checksum_url = match asset_url(&release, "SHA256SUMS") {
+        Ok(url) => url,
+        Err(error) => return Err(error),
+    };
+    let archive = match download(&client, archive_url, MAX_ARCHIVE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(error),
+    };
+    let manifest = match download(&client, checksum_url, MAX_CHECKSUM_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(error),
+    };
+    let expected = match checksum_for(&manifest, &archive_name) {
+        Ok(checksum) => checksum,
+        Err(error) => return Err(error),
+    };
     let actual = format!("{:x}", Sha256::digest(&archive));
     if actual != expected {
         return Err(UpdateError::ChecksumMismatch);
     }
 
-    let binary = extract_binary(&archive, std::env::consts::OS)?;
-    replace_executable(&std::env::current_exe()?, &binary)?;
+    let binary = match extract_binary(&archive, std::env::consts::OS) {
+        Ok(binary) => binary,
+        Err(error) => return Err(error),
+    };
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => return Err(UpdateError::Install(error)),
+    };
+    if let Err(error) = replace_executable(&executable, &binary) {
+        return Err(UpdateError::Install(error));
+    }
     Ok(UpdateOutcome::Updated {
         from: current,
         to: latest,
@@ -91,12 +141,104 @@ pub async fn update() -> Result<UpdateOutcome, UpdateError> {
 
 /// Checks GitHub for a newer compatible release without downloading it.
 pub async fn check() -> Result<UpdateCheck, UpdateError> {
-    platform_target(std::env::consts::OS, std::env::consts::ARCH)?;
-    let current = current_version()?;
-    let client = release_client()?;
-    let release = latest_release(&client).await?;
-    let latest = release_version(&release.tag_name)?;
+    if let Err(error) = platform_target(std::env::consts::OS, std::env::consts::ARCH) {
+        return Err(error);
+    }
+    let current = match current_version() {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
+    match fetch_latest_version().await {
+        Ok(latest) => Ok(classify_update(current, latest)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Like [`check`], but answers from `~/.ronin/update-check.json` when that
+/// cache is younger than `ttl`, so frequent launches do not hit GitHub. A
+/// missing, expired, or corrupt cache triggers a fresh check whose result is
+/// written back best effort; a failed write never fails the check.
+pub async fn check_cached(home: &Path, ttl: Duration) -> Result<UpdateCheck, UpdateError> {
+    if let Err(error) = platform_target(std::env::consts::OS, std::env::consts::ARCH) {
+        return Err(error);
+    }
+    let current = match current_version() {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
+    let cache_path = home.join(UPDATE_CHECK_CACHE);
+    let now_unix_secs = unix_now_secs();
+    if let Ok(raw) = fs::read(&cache_path) {
+        if let Some(latest) = fresh_cached_version(&raw, now_unix_secs, ttl) {
+            return Ok(classify_update(current, latest));
+        }
+    }
+    let latest = match fetch_latest_version().await {
+        Ok(latest) => latest,
+        Err(error) => return Err(error),
+    };
+    write_update_cache(&cache_path, now_unix_secs, &latest);
     Ok(classify_update(current, latest))
+}
+
+/// Fetches the latest release from GitHub and parses its version.
+async fn fetch_latest_version() -> Result<Version, UpdateError> {
+    let client = match release_client() {
+        Ok(client) => client,
+        Err(error) => return Err(error),
+    };
+    match latest_release(&client).await {
+        Ok(release) => release_version(&release.tag_name),
+        Err(error) => Err(error),
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// The cached latest version, if `raw` parses and was written less than `ttl`
+/// ago. A timestamp in the future (clock moved back) counts as expired.
+fn fresh_cached_version(raw: &[u8], now_unix_secs: u64, ttl: Duration) -> Option<Version> {
+    let cached = match serde_json::from_slice::<CachedUpdateCheck>(raw) {
+        Ok(cached) => cached,
+        Err(_) => return None,
+    };
+    let age_secs = match now_unix_secs.checked_sub(cached.checked_at_unix_secs) {
+        Some(age_secs) => age_secs,
+        None => return None,
+    };
+    if age_secs >= ttl.as_secs() {
+        return None;
+    }
+    Version::parse(&cached.latest_version).ok()
+}
+
+/// Atomically records the latest version; errors are ignored because the
+/// cache is only an optimization.
+fn write_update_cache(path: &Path, now_unix_secs: u64, latest: &Version) {
+    let Some(directory) = path.parent() else {
+        return;
+    };
+    let record = CachedUpdateCheck {
+        checked_at_unix_secs: now_unix_secs,
+        latest_version: latest.to_string(),
+    };
+    let Ok(json) = serde_json::to_vec(&record) else {
+        return;
+    };
+    if fs::create_dir_all(directory).is_err() {
+        return;
+    }
+    let Ok(mut temp) = NamedTempFile::new_in(directory) else {
+        return;
+    };
+    if temp.write_all(&json).is_ok() {
+        let _ = temp.persist(path);
+    }
 }
 
 fn classify_update(current: Version, latest: Version) -> UpdateCheck {
@@ -126,14 +268,27 @@ fn release_client() -> Result<Client, UpdateError> {
     }
 }
 
+/// Sends a GET and rejects non-success statuses.
+async fn get_checked(client: &Client, url: &str) -> Result<reqwest::Response, UpdateError> {
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(error) => return Err(UpdateError::Request(error)),
+    };
+    match response.error_for_status() {
+        Ok(response) => Ok(response),
+        Err(error) => Err(UpdateError::Request(error)),
+    }
+}
+
 async fn latest_release(client: &Client) -> Result<Release, UpdateError> {
-    Ok(client
-        .get(RELEASE_API)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+    let response = match get_checked(client, RELEASE_API).await {
+        Ok(response) => response,
+        Err(error) => return Err(error),
+    };
+    match response.json().await {
+        Ok(release) => Ok(release),
+        Err(error) => Err(UpdateError::Request(error)),
+    }
 }
 
 fn platform_target(os: &str, arch: &str) -> Result<&'static str, UpdateError> {
@@ -153,23 +308,29 @@ fn archive_name(os: &str, target: &str) -> String {
 }
 
 fn release_version(tag: &str) -> Result<Version, UpdateError> {
-    let value = tag
-        .strip_prefix("ronin-v")
-        .ok_or_else(|| UpdateError::InvalidRelease(format!("unexpected release tag {tag}")))?;
+    let value = match tag.strip_prefix("ronin-v") {
+        Some(value) => value,
+        None => {
+            return Err(UpdateError::InvalidRelease(format!(
+                "unexpected release tag {tag}"
+            )))
+        }
+    };
     Version::parse(value).map_err(|error| UpdateError::InvalidRelease(error.to_string()))
 }
 
 fn asset_url<'a>(release: &'a Release, name: &str) -> Result<&'a str, UpdateError> {
-    release
-        .assets
-        .iter()
-        .find(|asset| asset.name == name)
-        .map(|asset| asset.browser_download_url.as_str())
-        .ok_or_else(|| UpdateError::InvalidRelease(format!("missing {name}")))
+    match release.assets.iter().find(|asset| asset.name == name) {
+        Some(asset) => Ok(asset.browser_download_url.as_str()),
+        None => Err(UpdateError::InvalidRelease(format!("missing {name}"))),
+    }
 }
 
 async fn download(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>, UpdateError> {
-    let response = client.get(url).send().await?.error_for_status()?;
+    let response = match get_checked(client, url).await {
+        Ok(response) => response,
+        Err(error) => return Err(error),
+    };
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -179,7 +340,10 @@ async fn download(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>, U
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => return Err(UpdateError::Request(error)),
+        };
         if body.len() + chunk.len() > limit {
             return Err(UpdateError::InvalidRelease("download is too large".into()));
         }
@@ -189,17 +353,32 @@ async fn download(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>, U
 }
 
 fn checksum_for(manifest: &[u8], archive_name: &str) -> Result<String, UpdateError> {
-    let manifest = std::str::from_utf8(manifest)
-        .map_err(|_| UpdateError::InvalidRelease("checksum manifest is not UTF-8".into()))?;
+    let manifest = match std::str::from_utf8(manifest) {
+        Ok(manifest) => manifest,
+        Err(_) => {
+            return Err(UpdateError::InvalidRelease(
+                "checksum manifest is not UTF-8".into(),
+            ))
+        }
+    };
+    // A valid line is exactly `<checksum> <name>`, where `*name` marks binary mode.
     let mut matches = manifest.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
-        let checksum = fields.next()?;
-        let name = fields.next()?.trim_start_matches('*');
-        (name == archive_name && fields.next().is_none()).then_some(checksum)
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(checksum), Some(name), None) if name.trim_start_matches('*') == archive_name => {
+                Some(checksum)
+            }
+            _ => None,
+        }
     });
-    let checksum = matches.next().ok_or_else(|| {
-        UpdateError::InvalidRelease(format!("missing checksum for {archive_name}"))
-    })?;
+    let checksum = match matches.next() {
+        Some(checksum) => checksum,
+        None => {
+            return Err(UpdateError::InvalidRelease(format!(
+                "missing checksum for {archive_name}"
+            )))
+        }
+    };
     if matches.next().is_some()
         || checksum.len() != 64
         || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -231,10 +410,21 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, UpdateError> {
     Ok(bytes)
 }
 
+/// Extracts the Ronin executable from a release archive for `os`. Each
+/// format is compiled only where it ships (plus tests), so the archive
+/// crates can be platform-gated.
 fn extract_binary(archive: &[u8], os: &str) -> Result<Vec<u8>, UpdateError> {
-    if os == "windows" {
-        return extract_zip_binary(archive);
+    match os {
+        #[cfg(any(windows, test))]
+        "windows" => extract_zip_binary(archive),
+        #[cfg(any(not(windows), test))]
+        os if os != "windows" => extract_tar_gz_binary(archive),
+        _ => Err(UpdateError::UnsupportedPlatform(os.to_string())),
     }
+}
+
+#[cfg(any(not(windows), test))]
+fn extract_tar_gz_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
     let decoder = GzDecoder::new(Cursor::new(archive));
     let mut archive = tar::Archive::new(decoder);
     let mut binary = None;
@@ -272,6 +462,7 @@ fn extract_binary(archive: &[u8], os: &str) -> Result<Vec<u8>, UpdateError> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn extract_zip_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
     let mut archive = match ZipArchive::new(Cursor::new(archive)) {
         Ok(archive) => archive,
@@ -295,26 +486,38 @@ fn extract_zip_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
 }
 
 fn replace_executable(destination: &Path, binary: &[u8]) -> Result<(), std::io::Error> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| std::io::Error::other("executable has no parent directory"))?;
-    let mut replacement = NamedTempFile::new_in(parent)?;
-    replacement.write_all(binary)?;
-    replacement.as_file().sync_all()?;
+    let parent = match destination.parent() {
+        Some(parent) => parent,
+        None => return Err(std::io::Error::other("executable has no parent directory")),
+    };
+    let mut replacement = match NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = replacement.write_all(binary) {
+        return Err(error);
+    }
+    if let Err(error) = replacement.as_file().sync_all() {
+        return Err(error);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        replacement
+        if let Err(error) = replacement
             .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
+            .set_permissions(fs::Permissions::from_mode(0o755))
+        {
+            return Err(error);
+        }
     }
     #[cfg(windows)]
-    self_replace::self_replace(replacement.path())?;
+    let result = self_replace::self_replace(replacement.path());
     #[cfg(not(windows))]
-    replacement
-        .persist(destination)
-        .map_err(|error| error.error)?;
-    Ok(())
+    let result = match replacement.persist(destination) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.error),
+    };
+    result
 }
 
 #[cfg(test)]
@@ -333,10 +536,12 @@ mod tests {
             header.set_size(contents.len() as u64);
             header.set_mode(0o755);
             header.set_cksum();
-            builder
-                .append_data(&mut header, path, Cursor::new(contents))
-                .unwrap();
-            builder.finish().unwrap();
+            if let Err(error) = builder.append_data(&mut header, path, Cursor::new(contents)) {
+                panic!("append: {error}");
+            }
+            if let Err(error) = builder.finish() {
+                panic!("finish: {error}");
+            }
         }
         output
     }
@@ -345,27 +550,39 @@ mod tests {
         let mut output = Cursor::new(Vec::new());
         {
             let mut archive = ZipWriter::new(&mut output);
-            archive
-                .start_file(path, SimpleFileOptions::default())
-                .unwrap();
-            archive.write_all(contents).unwrap();
-            archive.finish().unwrap();
+            if let Err(error) = archive.start_file(path, SimpleFileOptions::default()) {
+                panic!("start: {error}");
+            }
+            if let Err(error) = archive.write_all(contents) {
+                panic!("write: {error}");
+            }
+            if let Err(error) = archive.finish() {
+                panic!("finish: {error}");
+            }
         }
         output.into_inner()
+    }
+
+    /// Unwraps a test result without `unwrap`, naming the failing step.
+    fn ok<T, E: std::fmt::Display>(result: Result<T, E>, step: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{step}: {error}"),
+        }
     }
 
     #[test]
     fn maps_release_targets() {
         assert_eq!(
-            platform_target("macos", "aarch64").unwrap(),
+            ok(platform_target("macos", "aarch64"), "target"),
             "aarch64-apple-darwin"
         );
         assert_eq!(
-            platform_target("linux", "x86_64").unwrap(),
+            ok(platform_target("linux", "x86_64"), "target"),
             "x86_64-unknown-linux-musl"
         );
         assert_eq!(
-            platform_target("windows", "x86_64").unwrap(),
+            ok(platform_target("windows", "x86_64"), "target"),
             "x86_64-pc-windows-msvc"
         );
         assert!(platform_target("windows", "aarch64").is_err());
@@ -378,7 +595,7 @@ mod tests {
     #[test]
     fn parses_only_ronin_release_tags() {
         assert_eq!(
-            release_version("ronin-v1.2.3").unwrap(),
+            ok(release_version("ronin-v1.2.3"), "version"),
             Version::new(1, 2, 3)
         );
         assert!(release_version("v1.2.3").is_err());
@@ -413,10 +630,21 @@ mod tests {
         let name = "ronin-aarch64-apple-darwin.tar.gz";
         let hash = "a".repeat(64);
         assert_eq!(
-            checksum_for(format!("{hash}  {name}\n").as_bytes(), name).unwrap(),
+            ok(
+                checksum_for(format!("{hash}  {name}\n").as_bytes(), name),
+                "checksum"
+            ),
+            hash
+        );
+        assert_eq!(
+            ok(
+                checksum_for(format!("{hash} *{name}\n").as_bytes(), name),
+                "binary-mode checksum"
+            ),
             hash
         );
         assert!(checksum_for(format!("{hash}  other-{name}\n").as_bytes(), name).is_err());
+        assert!(checksum_for(format!("{hash}  {name} extra\n").as_bytes(), name).is_err());
         assert!(
             checksum_for(format!("{hash}  {name}\n{hash}  {name}\n").as_bytes(), name).is_err()
         );
@@ -425,11 +653,13 @@ mod tests {
     #[test]
     fn extracts_only_the_expected_regular_file() {
         assert_eq!(
-            extract_binary(
-                &archive("ronin", b"binary", tar::EntryType::Regular),
-                "linux"
-            )
-            .unwrap(),
+            ok(
+                extract_binary(
+                    &archive("ronin", b"binary", tar::EntryType::Regular),
+                    "linux"
+                ),
+                "tar"
+            ),
             b"binary"
         );
         assert!(extract_binary(
@@ -443,7 +673,10 @@ mod tests {
         )
         .is_err());
         assert_eq!(
-            extract_binary(&zip_archive("ronin.exe", b"binary"), "windows").unwrap(),
+            ok(
+                extract_binary(&zip_archive("ronin.exe", b"binary"), "windows"),
+                "zip"
+            ),
             b"binary"
         );
         assert!(extract_binary(&zip_archive("other.exe", b"binary"), "windows").is_err());
@@ -470,18 +703,82 @@ mod tests {
 
     #[test]
     fn replaces_a_binary_and_sets_executable_permissions() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = ok(tempfile::tempdir(), "tempdir");
         let destination = directory.path().join("ronin");
-        fs::write(&destination, b"old").unwrap();
-        replace_executable(&destination, b"new").unwrap();
-        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        ok(fs::write(&destination, b"old"), "write");
+        ok(replace_executable(&destination, b"new"), "replace");
+        assert_eq!(ok(fs::read(&destination), "read"), b"new");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+                ok(fs::metadata(destination), "metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o755
             );
         }
+    }
+
+    fn cache_json(checked_at_unix_secs: u64, latest_version: &str) -> Vec<u8> {
+        serde_json::json!({
+            "checked_at_unix_secs": checked_at_unix_secs,
+            "latest_version": latest_version,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn cached_versions_are_used_only_while_fresh_and_valid() {
+        let ttl = Duration::from_secs(3600);
+        let now = 1_000_000;
+        assert_eq!(
+            fresh_cached_version(&cache_json(now - 10, "1.2.3"), now, ttl),
+            Some(Version::new(1, 2, 3))
+        );
+        // Expired, written in the future, unparsable version, or corrupt JSON.
+        assert_eq!(
+            fresh_cached_version(&cache_json(now - 3600, "1.2.3"), now, ttl),
+            None
+        );
+        assert_eq!(
+            fresh_cached_version(&cache_json(now + 10, "1.2.3"), now, ttl),
+            None
+        );
+        assert_eq!(
+            fresh_cached_version(&cache_json(now, "latest"), now, ttl),
+            None
+        );
+        assert_eq!(fresh_cached_version(b"{not json", now, ttl), None);
+    }
+
+    #[tokio::test]
+    async fn check_cached_answers_from_a_fresh_cache_without_the_network() {
+        let home = ok(tempfile::tempdir(), "tempdir");
+        let cache_path = home.path().join(UPDATE_CHECK_CACHE);
+        let current = ok(current_version(), "current version");
+        let newer = Version::new(current.major + 1, 0, 0);
+        write_update_cache(&cache_path, unix_now_secs(), &newer);
+        assert_eq!(
+            ok(
+                check_cached(home.path(), Duration::from_secs(3600)).await,
+                "check"
+            ),
+            UpdateCheck::Available {
+                current: current.clone(),
+                latest: newer,
+            }
+        );
+
+        write_update_cache(&cache_path, unix_now_secs(), &Version::new(0, 0, 1));
+        assert_eq!(
+            ok(
+                check_cached(home.path(), Duration::from_secs(3600)).await,
+                "check"
+            ),
+            UpdateCheck::Current { version: current }
+        );
     }
 }

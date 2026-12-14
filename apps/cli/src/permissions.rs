@@ -1,4 +1,7 @@
-use crate::config::{PermissionMode, RoninConfig};
+use crate::{
+    config::{PermissionMode, RoninConfig},
+    storage::{atomic_json, secure_dir},
+};
 use async_trait::async_trait;
 use fs2::FileExt;
 use ronin_agent_core::{
@@ -10,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -56,6 +58,10 @@ impl Default for PermissionStore {
 
 pub struct PermissionController {
     config: RoninConfig,
+    /// `config.allowed_commands`, normalized once with blank rules dropped.
+    allowed_command_rules: Vec<String>,
+    /// `config.denied_commands`, normalized once with blank rules dropped.
+    denied_command_rules: Vec<String>,
     dangerous: bool,
     key: String,
     root: String,
@@ -71,24 +77,29 @@ impl PermissionController {
         dangerous: bool,
         _interactive: bool,
     ) -> Result<Self, String> {
-        let root = fs::canonicalize(cwd)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .into_owned();
+        let root = match fs::canonicalize(cwd) {
+            Ok(root) => root.to_string_lossy().into_owned(),
+            Err(error) => return Err(error.to_string()),
+        };
         let key = format!("{:x}", Sha256::digest(root.as_bytes()));
         let path = home.join(".ronin/permissions.json");
         let mut warnings = Vec::new();
         let store = match fs::read_to_string(&path) {
-            Ok(v) => serde_json::from_str(&v).unwrap_or_else(|_| {
-                warnings.push(format!(
-                    "Ignoring malformed permission store at {}; no grants were loaded.",
-                    path.display()
-                ));
-                PermissionStore::default()
-            }),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(store) => store,
+                Err(_) => {
+                    warnings.push(format!(
+                        "Ignoring malformed permission store at {}; no grants were loaded.",
+                        path.display()
+                    ));
+                    PermissionStore::default()
+                }
+            },
             Err(_) => PermissionStore::default(),
         };
         Ok(Self {
+            allowed_command_rules: normalize_rules(&config.allowed_commands),
+            denied_command_rules: normalize_rules(&config.denied_commands),
             config,
             dangerous,
             key,
@@ -109,34 +120,13 @@ impl PermissionController {
     }
 
     fn save(&self, store: &PermissionStore) -> Result<(), String> {
-        let dir = match self.store_dir() {
-            Ok(dir) => dir,
-            Err(error) => return Err(error),
-        };
-        if let Err(error) = secure_store_dir(dir) {
+        if let Err(error) = self.store_dir() {
             return Err(error);
         }
-        let mut tmp = match tempfile::NamedTempFile::new_in(dir) {
-            Ok(tmp) => tmp,
-            Err(error) => return Err(error.to_string()),
-        };
-        if let Err(error) = serde_json::to_writer_pretty(&mut tmp, store) {
-            return Err(error.to_string());
+        match atomic_json(&self.path, store) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(error.to_string()),
         }
-        if let Err(error) = writeln!(tmp) {
-            return Err(error.to_string());
-        }
-        if let Err(error) = tmp.persist(&self.path) {
-            return Err(error.to_string());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(error) = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)) {
-                return Err(error.to_string());
-            }
-        }
-        Ok(())
     }
 
     /// Applies `mutate` to the latest on-disk permission store while holding an
@@ -154,8 +144,8 @@ impl PermissionController {
             Ok(dir) => dir,
             Err(error) => return Err(error),
         };
-        if let Err(error) = secure_store_dir(dir) {
-            return Err(error);
+        if let Err(error) = secure_dir(dir) {
+            return Err(error.to_string());
         }
         let lock_file = match fs::OpenOptions::new()
             .read(true)
@@ -219,8 +209,9 @@ impl PermissionController {
         } else {
             self.config.permission_mode
         };
-        let name = tool.definition().name;
-        if self.config.denied_tools.contains(&name) {
+        let name = tool.name();
+        let is_named = |tools: &[String]| tools.iter().any(|tool| tool.as_str() == name);
+        if is_named(&self.config.denied_tools) {
             return Some(false);
         }
         if tool.kind() == AgentToolKind::Read {
@@ -236,7 +227,7 @@ impl PermissionController {
         };
         let raw_command = (tool.kind() == AgentToolKind::Shell).then(|| raw_shell_command(desc));
         let command = raw_command.map(normalize_command);
-        if raw_command.is_some_and(|c| matches_deny_rule(c, &self.config.denied_commands)) {
+        if raw_command.is_some_and(|c| matches_deny_rule(c, &self.denied_command_rules)) {
             return Some(false);
         }
         // Rules and grants are single-line; a multi-line command runs several
@@ -244,11 +235,11 @@ impl PermissionController {
         let is_multiline = raw_command.is_some_and(|c| c.contains(['\n', '\r']));
         let store = lock_ignoring_poison(&self.store);
         let grants = store.workspaces.get(&self.key);
-        let allowed = self.config.allowed_tools.contains(&name)
-            || raw_command.is_some_and(|c| matches_rule(c, &self.config.allowed_commands))
+        let allowed = is_named(&self.config.allowed_tools)
+            || raw_command.is_some_and(|c| matches_normalized_rule(c, &self.allowed_command_rules))
             || grants.is_some_and(|g| {
                 if tool.kind() == AgentToolKind::Edit {
-                    g.allowed_tools.contains(&name)
+                    is_named(&g.allowed_tools)
                 } else {
                     !is_multiline
                         && command
@@ -270,7 +261,7 @@ impl PermissionController {
         tool: &dyn AgentTool,
         description: &ToolPermissionDescription,
     ) -> Result<(), String> {
-        let name = tool.definition().name;
+        let name = tool.name();
         let command = (tool.kind() == AgentToolKind::Shell)
             .then(|| normalize_command(&description.persistence_key));
         let is_edit = tool.kind() == AgentToolKind::Edit;
@@ -285,8 +276,12 @@ impl PermissionController {
                     });
             let mut changed = false;
             if is_edit {
-                if !grants.allowed_tools.contains(&name) {
-                    grants.allowed_tools.push(name);
+                if !grants
+                    .allowed_tools
+                    .iter()
+                    .any(|tool| tool.as_str() == name)
+                {
+                    grants.allowed_tools.push(name.into_owned());
                     changed = true;
                 }
             } else if let Some(command) = command {
@@ -300,16 +295,11 @@ impl PermissionController {
     }
 
     pub fn take_warnings(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .warnings
-                .lock()
-                .expect("permission warning lock poisoned"),
-        )
+        std::mem::take(&mut *lock_ignoring_poison(&self.warnings))
     }
 
     pub fn grants(&self) -> Vec<StoredPermissionGrant> {
-        let store = self.store.lock().expect("permission store lock poisoned");
+        let store = lock_ignoring_poison(&self.store);
         let mut out = Vec::new();
         for (workspace_key, workspace) in &store.workspaces {
             for value in &workspace.allowed_tools {
@@ -364,20 +354,6 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-fn secure_store_dir(dir: &Path) -> Result<(), String> {
-    if let Err(error) = fs::create_dir_all(dir) {
-        return Err(error.to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
-            return Err(error.to_string());
-        }
-    }
-    Ok(())
-}
-
 fn grant(workspace_key: &str, path: &str, kind: &str, value: &str) -> StoredPermissionGrant {
     StoredPermissionGrant {
         id: grant_id(workspace_key, kind, value),
@@ -422,6 +398,28 @@ fn has_shell_control(command: &str) -> bool {
 /// are rejected when the command chains, pipes, redirects, or opens a
 /// subshell, so `"git status"` never allows `"git status; rm -rf /"`.
 pub fn matches_rule(command: &str, rules: &[String]) -> bool {
+    matches_normalized_rule(command, &normalize_rules(rules))
+}
+
+/// Normalizes command rules once, dropping rules that are blank.
+fn normalize_rules(rules: &[String]) -> Vec<String> {
+    rules
+        .iter()
+        .map(|rule| normalize_command(rule))
+        .filter(|rule| !rule.is_empty())
+        .collect()
+}
+
+/// Whether normalized `command` is `rule` or `rule` followed by arguments.
+fn is_rule_or_prefix(command: &str, rule: &str) -> bool {
+    match command.strip_prefix(rule) {
+        Some(rest) => rest.is_empty() || rest.starts_with(' '),
+        None => false,
+    }
+}
+
+/// [`matches_rule`] for rules already passed through [`normalize_rules`].
+fn matches_normalized_rule(command: &str, rules: &[String]) -> bool {
     // Check the raw text: normalizing collapses newlines into spaces, which
     // would hide a second command.
     if command.contains(['\n', '\r']) {
@@ -430,11 +428,11 @@ pub fn matches_rule(command: &str, rules: &[String]) -> bool {
     let has_control = has_shell_control(command);
     let command = normalize_command(command);
     rules.iter().any(|rule| {
-        let rule = normalize_command(rule);
-        if rule.is_empty() {
-            return false;
+        if has_control {
+            command == *rule
+        } else {
+            is_rule_or_prefix(&command, rule)
         }
-        command == rule || (!has_control && command.starts_with(&format!("{rule} ")))
     })
 }
 
@@ -453,14 +451,12 @@ fn raw_shell_command(description: &ToolPermissionDescription) -> &str {
 
 /// Returns whether `command`, or any command chained inside it, matches a
 /// deny rule. Unlike allow rules, deny rules must keep matching chained
-/// commands so `"ls; rm -rf /"` is still caught by a `"rm"` rule.
+/// commands so `"ls; rm -rf /"` is still caught by a `"rm"` rule. `rules`
+/// must already be passed through [`normalize_rules`].
 fn matches_deny_rule(command: &str, rules: &[String]) -> bool {
     let matches_segment = |segment: &str| {
         let segment = normalize_command(segment);
-        rules.iter().any(|rule| {
-            let rule = normalize_command(rule);
-            !rule.is_empty() && (segment == rule || segment.starts_with(&format!("{rule} ")))
-        })
+        rules.iter().any(|rule| is_rule_or_prefix(&segment, rule))
     };
     matches_segment(command)
         || command
@@ -571,7 +567,7 @@ mod tests {
 
     #[test]
     fn deny_rules_still_catch_chained_commands() {
-        let denied = rules(&["rm"]);
+        let denied = normalize_rules(&rules(&["rm", "  "]));
         assert!(matches_deny_rule("rm -rf /", &denied));
         assert!(matches_deny_rule("ls; rm -rf /", &denied));
         assert!(matches_deny_rule("ls && rm -rf /", &denied));
@@ -605,6 +601,60 @@ mod tests {
             controller.preauthorize(&bash, Some(&description("git status; rm -rf /"))),
             None
         );
+    }
+
+    #[test]
+    fn config_command_rules_are_normalized_once_at_construction() {
+        let home = temp_dir();
+        let cwd = temp_dir();
+        let config = RoninConfig {
+            allowed_commands: rules(&["  cargo   test ", "", "   "]),
+            denied_commands: rules(&[" git  push ", " "]),
+            ..RoninConfig::default()
+        };
+        let controller =
+            match PermissionController::new(cwd.path(), home.path(), config, false, false) {
+                Ok(controller) => controller,
+                Err(error) => panic!("controller: {error}"),
+            };
+        assert_eq!(controller.allowed_command_rules, ["cargo test"]);
+        assert_eq!(controller.denied_command_rules, ["git push"]);
+        let bash = FakeTool {
+            name: "bash",
+            kind: AgentToolKind::Shell,
+        };
+        assert_eq!(
+            controller.preauthorize(&bash, Some(&description("cargo test -p ronin"))),
+            Some(true)
+        );
+        assert_eq!(
+            controller.preauthorize(&bash, Some(&description("ls && git push --force"))),
+            Some(false)
+        );
+        assert_eq!(
+            controller.preauthorize(&bash, Some(&description("echo hi"))),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_dir();
+        let cwd = temp_dir();
+        let controller = controller(home.path(), cwd.path(), PermissionMode::Default, false);
+        let bash = FakeTool {
+            name: "bash",
+            kind: AgentToolKind::Shell,
+        };
+        assert!(controller
+            .persist_grant(&bash, &description("cargo build"))
+            .is_ok());
+        match fs::metadata(home.path().join(".ronin/permissions.json")) {
+            Ok(metadata) => assert_eq!(metadata.permissions().mode() & 0o777, 0o600),
+            Err(error) => panic!("metadata: {error}"),
+        }
     }
 
     #[test]
@@ -770,7 +820,7 @@ mod tests {
         let home = temp_dir();
         let cwd = temp_dir();
         let path = home.path().join(".ronin/permissions.json");
-        assert!(secure_store_dir(&home.path().join(".ronin")).is_ok());
+        assert!(secure_dir(&home.path().join(".ronin")).is_ok());
         assert!(fs::write(&path, "not json").is_ok());
         let controller = controller(home.path(), cwd.path(), PermissionMode::Default, false);
         let bash = FakeTool {

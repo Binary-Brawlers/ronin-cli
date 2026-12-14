@@ -67,6 +67,11 @@ pub struct ToolPermissionDescription {
 #[async_trait]
 pub trait AgentTool: Send + Sync {
     fn definition(&self) -> AgentToolDefinition;
+    /// The tool's model-facing name. Defaults to `definition().name`; override it to
+    /// avoid building the full JSON schema when only the name is needed.
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(self.definition().name)
+    }
     fn kind(&self) -> AgentToolKind;
     async fn describe_permission(
         &self,

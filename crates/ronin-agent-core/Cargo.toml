@@ -20,7 +20,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

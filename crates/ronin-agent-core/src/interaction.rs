@@ -114,6 +114,10 @@ impl AgentTool for AskUser {
         }
     }
 
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("ask_user")
+    }
+
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Interact
     }

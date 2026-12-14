@@ -30,7 +30,7 @@ use self::{
     render::{
         banner, close_segment, commit_change_diff, commit_help, commit_turn_stats,
         commit_turn_summary, commit_user_prompt, credits, draw_running, git_branch,
-        handle_run_event, note, short_id, BannerInfo, Screen, StatusInfo, TurnView,
+        handle_run_event, note, short_id, BannerInfo, Screen, TurnView,
     },
     theme::Tone,
 };
@@ -39,19 +39,18 @@ use crate::{
     config::{load_config_with_overrides, PermissionMode, RoninConfig, ThemeMode},
     context::init_content,
     permissions::{resolve_permission_mode, PermissionController},
-    run::{compact_session, is_project_instruction, run_prompt, RunEvent, RunOutcome, RunRequest},
+    run::{compact_session, is_project_instruction, run_prompt, RunRequest},
     storage::{user_home_dir, LocalSession, SessionStore},
 };
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use ronin_agent_core::{create_mutation_tools, diff_file_changes, undo_file_changes};
 use std::{
-    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinError};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Runs the interactive TUI until the user quits. Returns the process exit
@@ -104,7 +103,9 @@ pub async fn pick_session_interactive(
     cwd: &Path,
     theme: ThemeMode,
 ) -> Result<Option<String>, String> {
-    let sessions = store.list(Some(cwd));
+    // Summaries skip transcripts; this runs before the picker opens, so the
+    // borrowed store need not move onto a blocking worker.
+    let sessions = store.list_summaries(Some(cwd));
     if sessions.is_empty() {
         return Err("No local session exists for this workspace.".into());
     }
@@ -166,7 +167,12 @@ impl App<'_> {
             if let Err(error) = screen.take_failure() {
                 return Err(error);
             }
-            let status = self.status_info();
+            let status = render::status_line(
+                &self.model,
+                self.branch.as_deref(),
+                self.session.as_ref(),
+                &screen.theme,
+            );
             let input =
                 match read_input(screen, &mut composer, &status, &mut self.permission_mode).await {
                     Ok(Some(input)) => input,
@@ -182,34 +188,18 @@ impl App<'_> {
                     }
                     Err(error) => return Err(error),
                 };
-            let value = input.trim().to_string();
+            let value = input.trim();
             if value.is_empty() {
                 continue;
             }
-            commit_user_prompt(screen, &value);
+            commit_user_prompt(screen, value);
             if value.starts_with('/') {
-                match self.run_command(screen, &value).await {
+                match self.run_command(screen, value).await {
                     Flow::Continue => continue,
                     Flow::Exit => return Ok(0),
                 }
             }
-            self.submit_prompt(screen, &value).await;
-        }
-    }
-
-    fn status_info(&self) -> StatusInfo {
-        StatusInfo {
-            model: self.model.clone(),
-            branch: self.branch.clone(),
-            session_id: self.session.as_ref().map(|session| session.id.clone()),
-            cost_micro: match &self.session {
-                Some(session) => session.cost_micro,
-                None => 0,
-            },
-            context_percent: self
-                .session
-                .as_ref()
-                .and_then(|session| session.context_percent),
+            self.submit_prompt(screen, value).await;
         }
     }
 
@@ -467,7 +457,22 @@ impl App<'_> {
     }
 
     async fn switch_session(&mut self, screen: &mut Screen) {
-        let sessions = self.store.list(Some(self.cwd));
+        // Disk reads run on a blocking worker so the UI loop stays live; only
+        // metadata is read for the listing, and only the chosen transcript.
+        let store = self.store.clone();
+        let cwd = self.cwd.to_path_buf();
+        let sessions =
+            match tokio::task::spawn_blocking(move || store.list_summaries(Some(&cwd))).await {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    note(
+                        screen,
+                        &format!("Could not list sessions: {error}"),
+                        Tone::Error,
+                    );
+                    return;
+                }
+            };
         if sessions.is_empty() {
             note(
                 screen,
@@ -489,7 +494,19 @@ impl App<'_> {
             note(screen, "Already in that session.", Tone::Muted);
             return;
         }
-        match self.store.load(&chosen) {
+        let store = self.store.clone();
+        let loaded = match tokio::task::spawn_blocking(move || store.load(&chosen)).await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                note(
+                    screen,
+                    &format!("Could not load session: {error}"),
+                    Tone::Error,
+                );
+                return;
+            }
+        };
+        match loaded {
             Ok(next) => {
                 let title = match &next.title {
                     Some(title) => title.clone(),
@@ -698,34 +715,30 @@ impl App<'_> {
         let mut question: Option<QuestionPrompt> = None;
         let mut input_open = true;
         let mut ticker = tokio::time::interval(Duration::from_millis(80));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = true;
         let result = loop {
-            let theme = screen.theme;
-            let tick = screen.tick;
-            let drawn = screen.draw(|frame| {
-                draw_running(
-                    frame,
-                    &theme,
-                    tick,
-                    &view,
-                    permission.as_mut().map(|(panel, _)| panel),
-                    question.as_ref(),
-                );
-            });
-            if let Err(error) = drawn {
-                cancel.cancel();
-                task.abort();
-                return Err(error.into());
+            if dirty {
+                let theme = screen.theme;
+                let tick = screen.tick;
+                if let Err(error) = screen.draw(|frame| {
+                    draw_running(
+                        frame,
+                        &theme,
+                        tick,
+                        &mut view,
+                        permission.as_mut().map(|(panel, _)| panel),
+                        question.as_ref(),
+                    );
+                }) {
+                    cancel.cancel();
+                    task.abort();
+                    return Err(error.into());
+                }
+                dirty = false;
             }
-            let step = tokio::select! {
-                value = &mut task => TurnStep::Finished(Box::new(value)),
-                _ = ticker.tick() => TurnStep::Tick,
-                Some(event) = event_rx.recv() => TurnStep::Run(event),
-                Some(request) = permission_rx.recv(), if permission.is_none() || view.stopping => TurnStep::Permission(request),
-                Some(request) = question_rx.recv(), if question.is_none() || view.stopping => TurnStep::Question(request),
-                input = screen.events.next(), if input_open => TurnStep::Input(input),
-            };
-            match step {
-                TurnStep::Finished(value) => match *value {
+            tokio::select! {
+                value = &mut task => match value {
                     Ok(result) => break result,
                     Err(error) => {
                         if error.is_panic() {
@@ -734,110 +747,87 @@ impl App<'_> {
                         break Err(format!("The agent task stopped unexpectedly: {error}"));
                     }
                 },
-                TurnStep::Tick => screen.tick += 1,
-                TurnStep::Run(event) => handle_run_event(screen, &mut view, event),
-                TurnStep::Permission(request) => {
-                    // After an interrupt, deny queued prompts instead of
-                    // popping open another modal.
+                _ = ticker.tick(), if permission.is_none() && question.is_none() => {
+                    screen.tick += 1;
+                    dirty = true;
+                }
+                Some(event) = event_rx.recv() => {
+                    handle_run_event(screen, &mut view, event);
+                    // Drain a snapshot so a continuous producer cannot starve input.
+                    let mut queued = event_rx.len();
+                    while let Ok(next) = event_rx.try_recv() {
+                        handle_run_event(screen, &mut view, next);
+                        queued = queued.saturating_sub(1);
+                        if queued == 0 || task.is_finished() ||
+                            !permission_rx.is_empty() || !question_rx.is_empty() {
+                            break;
+                        }
+                    }
+                    dirty = true;
+                }
+                Some(request) = permission_rx.recv(), if permission.is_none() || view.stopping => {
                     if view.stopping {
                         let _ = request.response.send(PermissionDecision::No);
                     } else {
                         close_segment(screen, &mut view);
-                        permission =
-                            Some((PermissionView::new(request.description), request.response));
+                        permission = Some((PermissionView::new(request.description), request.response));
+                        dirty = true;
                     }
                 }
-                TurnStep::Question(request) => {
+                Some(request) = question_rx.recv(), if question.is_none() || view.stopping => {
                     if view.stopping {
-                        let _ = request
-                            .response
-                            .send(Err("The user cancelled the question.".into()));
+                        let _ = request.response.send(Err("The user cancelled the question.".into()));
                     } else if let Some(prompt) = QuestionPrompt::open(request) {
                         close_segment(screen, &mut view);
                         question = Some(prompt);
+                        dirty = true;
                     }
                 }
-                TurnStep::Input(input) => {
-                    let event = match input {
-                        Some(Ok(event)) => event,
-                        // Input closed: stop the turn rather than spin on EOF.
-                        Some(Err(_)) | None => {
+                input = next_input(&mut screen.events), if input_open => {
+                    let interrupt = match input {
+                        Err(_) => {
                             input_open = false;
-                            stop_turn(
-                                &cancel,
-                                &mut view,
-                                &mut permission,
-                                &mut question,
-                                &mut permission_rx,
-                                &mut question_rx,
-                            );
+                            true
+                        }
+                        Ok(Event::Resize(..)) => false,
+                        Ok(Event::Paste(text)) => {
+                            dirty = question.as_mut().is_some_and(|prompt| prompt.paste(&text));
                             continue;
                         }
-                    };
-                    let key = match event {
-                        Event::Key(key) => key,
-                        Event::Paste(text) => {
-                            if let Some(prompt) = question.as_mut() {
-                                prompt.paste(&text);
-                            }
-                            continue;
-                        }
+                        Ok(Event::Key(key)) => match (&mut question, &mut permission) {
+                            (Some(prompt), _) => match handle_question_key(prompt, key) {
+                                QuestionKey::Ignored => continue,
+                                QuestionKey::Pending => false,
+                                QuestionKey::Complete => {
+                                    if let Some(prompt) = question.take() {
+                                        prompt.complete();
+                                    }
+                                    false
+                                }
+                                QuestionKey::Cancel => true,
+                            },
+                            (_, Some((panel, _))) => match handle_permission_key(panel, key) {
+                                PermissionKey::Ignored => continue,
+                                PermissionKey::Scrolled => false,
+                                PermissionKey::Decide(decision) => {
+                                    if let Some((_, response)) = permission.take() {
+                                        let _ = response.send(decision);
+                                    }
+                                    false
+                                }
+                                PermissionKey::Cancel => true,
+                            },
+                            _ if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL)) => true,
+                            _ => continue,
+                        },
                         _ => continue,
                     };
-                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                        continue;
-                    }
-                    let interrupt = key.code == KeyCode::Esc
-                        || (key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL));
-                    if let Some(prompt) = question.as_mut() {
-                        match handle_question_key(prompt, key) {
-                            QuestionKey::Pending => {}
-                            QuestionKey::Complete => {
-                                if let Some(prompt) = question.take() {
-                                    prompt.complete();
-                                }
-                            }
-                            QuestionKey::Cancel => stop_turn(
-                                &cancel,
-                                &mut view,
-                                &mut permission,
-                                &mut question,
-                                &mut permission_rx,
-                                &mut question_rx,
-                            ),
-                        }
-                        continue;
-                    }
-                    if let Some((permission_view, _)) = permission.as_mut() {
-                        match handle_permission_key(permission_view, key) {
-                            PermissionKey::Decide(decision) => {
-                                if let Some((_, response)) = permission.take() {
-                                    let _ = response.send(decision);
-                                }
-                            }
-                            PermissionKey::Cancel => stop_turn(
-                                &cancel,
-                                &mut view,
-                                &mut permission,
-                                &mut question,
-                                &mut permission_rx,
-                                &mut question_rx,
-                            ),
-                            PermissionKey::Ignored => {}
-                        }
-                        continue;
-                    }
                     if interrupt {
-                        stop_turn(
-                            &cancel,
-                            &mut view,
-                            &mut permission,
-                            &mut question,
-                            &mut permission_rx,
-                            &mut question_rx,
-                        );
+                        stop_turn(&cancel, &mut view, &mut permission, &mut question,
+                            &mut permission_rx, &mut question_rx);
                     }
+                    dirty = true;
                 }
             }
         };
@@ -861,15 +851,28 @@ impl App<'_> {
     }
 }
 
-/// One wake-up of the turn loop.
-enum TurnStep {
-    // Boxed: the outcome is far larger than every other wake-up.
-    Finished(Box<Result<Result<RunOutcome, String>, JoinError>>),
-    Tick,
-    Run(RunEvent),
-    Permission(PermissionRequest),
-    Question(QuestionRequest),
-    Input(Option<Result<Event, io::Error>>),
+/// Keep the cursor visible without scrolling beyond the last page.
+fn scroll_offset(offset: usize, cursor: usize, len: usize, page: usize) -> usize {
+    offset
+        .clamp((cursor + 1).saturating_sub(page), cursor)
+        .min(len.saturating_sub(page))
+}
+
+fn is_press(key: &KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
+/// Waits for actionable input, reporting EOF and read errors to the active loop.
+async fn next_input(events: &mut EventStream) -> Result<Event, String> {
+    loop {
+        match events.next().await {
+            Some(Ok(event @ (Event::Resize(..) | Event::Paste(_)))) => return Ok(event),
+            Some(Ok(Event::Key(key))) if is_press(&key) => return Ok(Event::Key(key)),
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(error.to_string()),
+            None => return Err("Terminal input closed".into()),
+        }
+    }
 }
 
 /// Interrupts the turn: denies the open prompt and everything already

@@ -6,7 +6,7 @@
 //! the inline viewport, so every external string passes through
 //! [`sanitize_terminal_text`] before rendering.
 
-use std::{iter::Peekable, str::Chars};
+use std::{borrow::Cow, iter::Peekable, str::Chars};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -14,7 +14,14 @@ use unicode_width::UnicodeWidthStr;
 /// carriage returns, bidi overrides, and C0/C1 control characters.
 ///
 /// `\n` is preserved and `\t` becomes two spaces so indentation survives.
-pub(crate) fn sanitize_terminal_text(input: &str) -> String {
+/// Printable ASCII and newlines pass through without allocation.
+pub(crate) fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
+    if input
+        .bytes()
+        .all(|byte| matches!(byte, b' '..=b'~' | b'\n'))
+    {
+        return Cow::Borrowed(input);
+    }
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(character) = chars.next() {
@@ -31,7 +38,7 @@ pub(crate) fn sanitize_terminal_text(input: &str) -> String {
             other => output.push(other),
         }
     }
-    output
+    Cow::Owned(output)
 }
 
 fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
@@ -143,13 +150,13 @@ fn wrap_line(line: &str, width: usize, lines: &mut Vec<String>) {
 }
 
 /// Truncates `text` to at most `max_width` cells on a grapheme boundary,
-/// appending `…` when anything was cut.
-pub(crate) fn truncate_display(text: &str, max_width: usize) -> String {
+/// borrowing text that fits and appending `…` on truncation when space allows.
+pub(crate) fn truncate_display(text: &str, max_width: usize) -> Cow<'_, str> {
     if display_width(text) <= max_width {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     if max_width == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let budget = max_width - 1;
     let mut output = String::new();
@@ -163,12 +170,21 @@ pub(crate) fn truncate_display(text: &str, max_width: usize) -> String {
         used += grapheme_width;
     }
     output.push('…');
-    output
+    Cow::Owned(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrows_safe_ascii_and_text_that_fits() {
+        let input = " ~\nplain text";
+        assert!(matches!(sanitize_terminal_text(input), Cow::Borrowed(text) if text == input));
+        assert!(matches!(truncate_display("日本", 4), Cow::Borrowed("日本")));
+        assert!(matches!(truncate_display("abc", 5), Cow::Borrowed("abc")));
+        assert_eq!(truncate_display("abc", 0), "");
+    }
 
     #[test]
     fn strips_ansi_osc_and_control_characters() {
