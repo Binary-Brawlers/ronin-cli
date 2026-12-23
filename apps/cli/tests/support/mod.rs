@@ -133,6 +133,13 @@ impl Endpoint {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Windows needs these to open sockets and to find PowerShell.
+        #[cfg(windows)]
+        for name in ["SystemRoot", "PATH"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
     }
 }

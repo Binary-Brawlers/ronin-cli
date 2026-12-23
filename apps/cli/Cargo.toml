@@ -54,6 +54,8 @@ uuid.workspace = true
 
 # The updater extracts .zip releases on Windows and .tar.gz releases elsewhere.
 [target.'cfg(windows)'.dependencies]
+# `zip` leaves the choice of compression backend to us; flate2's default features provide one.
+flate2.workspace = true
 self-replace.workspace = true
 zip.workspace = true
 
