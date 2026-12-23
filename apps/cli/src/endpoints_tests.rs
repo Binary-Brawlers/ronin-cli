@@ -364,7 +364,8 @@ async fn models_and_price_limits() {
         })
     ));
     assert!(server.next().await.starts_with("GET /v1/models "));
-    assert_eq!(body(&server.next().await)["max_tokens"], 5);
+    // 21 micro-USD, less about 4.5 for the prompt, at 4 per output token.
+    assert_eq!(body(&server.next().await)["max_tokens"], 4);
 }
 
 #[tokio::test]
@@ -518,5 +519,52 @@ async fn failed_compaction_preserves_saved_session() {
             before
         );
         token.cancel();
+    }
+}
+
+#[test]
+fn budget_covers_the_prompt() {
+    let model: Model = checked(serde_json::from_value(
+        json!({"id":"m","input_price_per_million":2.0,"output_price_per_million":4.0}),
+    ));
+    let mut request = request();
+    request.messages = vec![AgentMessage::user("x".repeat(4000))];
+    // About 1,000 prompt tokens cost 2,000 micro-USD.
+    request.max_cost_micro = Some(3000);
+    let body = checked(request_body(&request, "m", &model));
+    assert!(body["max_tokens"]
+        .as_u64()
+        .is_some_and(|limit| (200..=250).contains(&limit)));
+    request.max_cost_micro = Some(1500);
+    assert!(
+        matches!(request_body(&request, "m", &model), Err(error) if error.code == "budget_exhausted")
+    );
+}
+
+#[tokio::test]
+async fn complete_call_at_the_output_limit_still_runs() {
+    let reply = r#"{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"function":{"name":"x","arguments":"{}"}}]}}]}"#;
+    let server = Server::new(vec![ok(reply)]).await;
+    let events = checked(run(&client(config(&server.url, "", "")), request()).await);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Done {
+            finish_reason: FinishReason::ToolCalls,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn only_remote_http_sends_in_clear() {
+    for (url, clear) in [
+        ("http://localhost:1", false),
+        ("http://127.0.0.1", false),
+        ("http://[::1]:1", false),
+        ("https://mcp.example.com", false),
+        ("http://mcp.example.com", true),
+        ("http://localhost.example.com", true),
+    ] {
+        assert_eq!(sends_in_clear(&checked(Url::parse(url))), clear, "{url}");
     }
 }

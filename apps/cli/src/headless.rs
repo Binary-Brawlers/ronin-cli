@@ -2,7 +2,7 @@
 use crate::{
     config::PermissionMode,
     frontmatter::valid_pattern,
-    run::{RunEvent, RunOutcome},
+    run::{command_ran, RunEvent, RunOutcome},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ronin_agent_core::{AgentLoopEvent as Event, ContentPart, MessageContent, TokenUsage};
@@ -64,7 +64,10 @@ pub fn content(prompt: String, images: &[PathBuf]) -> Result<MessageContent, Str
 /// Map startup and transport failures to the documented process status.
 pub fn error_code(message: &str) -> i32 {
     let lower = message.to_lowercase();
-    if lower.contains("cancelled") {
+    // First, because argument errors quote user text such as file names.
+    if message.starts_with("--") || message.starts_with("Use either --") {
+        2
+    } else if lower.contains("cancelled") {
         130
     } else if [
         "credentials_missing",
@@ -86,8 +89,6 @@ pub fn error_code(message: &str) -> i32 {
         4
     } else if lower.contains("context_length_exceeded") {
         5
-    } else if message.starts_with("--") || message.starts_with("Use either --") {
-        2
     } else {
         1
     }
@@ -108,6 +109,7 @@ pub struct Stream {
     denied: Vec<String>,
     paths: Vec<String>,
     commands: Vec<String>,
+    pending_commands: HashMap<(String, String), String>,
     pending_usage: Option<Value>,
 }
 impl Stream {
@@ -233,7 +235,8 @@ impl Stream {
                 if name == "bash" {
                     if let Ok(input) = serde_json::from_str::<Value>(&args) {
                         if let Some(command) = input["command"].as_str() {
-                            self.commands.push(command.to_owned());
+                            self.pending_commands
+                                .insert((scope.clone(), call_id.clone()), command.to_owned());
                         }
                     }
                 }
@@ -246,7 +249,13 @@ impl Stream {
                 json!({"type":"tool_started","name":name,"call_id":call_id})
             }
             Event::ToolEnd(name, output, is_error, call_id, duration_ms, metadata, _) => {
-                if let Some(entries) = self.plans.remove(&(scope, call_id.clone())) {
+                let key = (scope, call_id.clone());
+                if let Some(command) = self.pending_commands.remove(&key) {
+                    if command_ran(&output, is_error, &metadata) {
+                        self.commands.push(command);
+                    }
+                }
+                if let Some(entries) = self.plans.remove(&key) {
                     if !is_error {
                         plan = Some(json!({"type":"plan","entries":entries}))
                     }
@@ -315,4 +324,11 @@ impl Stream {
         let r = &outcome.result;
         self.write(json!({"type":"result","stop_reason":r.stop_reason,"text":r.final_text,"rounds":r.rounds,"cost_credits":outcome.invocation_cost_micro as f64/1e6,"usage":r.last_usage.as_ref().map(usage),"changed_files":outcome.affected_paths,"commands":outcome.commands,"denied_tools":outcome.denied_tools,"exit_code":outcome.code}),cancel)
     }
+}
+
+#[test]
+fn argument_errors_ignore_words_in_file_names() {
+    assert_eq!(error_code("--image author.png: not found"), 2);
+    assert_eq!(error_code("--image cancelled.png: not found"), 2);
+    assert_eq!(error_code("credentials_missing: sign in"), 6);
 }

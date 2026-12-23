@@ -245,6 +245,20 @@ pub async fn run_agent_loop(
         };
         let stream = match completion {
             Ok(stream) => stream,
+            // The client can price the prompt, so it may find the rest of the budget too small.
+            Err(error) if error.code == "budget_exhausted" => {
+                return Ok(finish(
+                    &options,
+                    messages,
+                    final_text,
+                    round,
+                    cost,
+                    last_usage,
+                    context_percent,
+                    sources,
+                    AgentStopReason::BudgetExhausted,
+                ))
+            }
             Err(error) => return Err(error),
         };
         emit(

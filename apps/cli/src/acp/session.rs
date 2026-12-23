@@ -99,6 +99,22 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Hooks for work done outside the shared prompt runner, with warnings sent to the client.
+    pub(super) fn bound_hooks(self: &Arc<Self>) -> Arc<BoundHooks> {
+        let weak = Arc::downgrade(self);
+        self.extensions
+            .hooks
+            .clone()
+            .with_warning_handler(move |warning| {
+                if let Some(session) = weak.upgrade() {
+                    session.note(&warning)
+                }
+            })
+            .bind(&self.id)
+    }
+}
+
 fn spec(server: wire::McpServer) -> Result<McpServerSpec, Error> {
     match server {
         wire::McpServer::Stdio(s) => Ok(McpServerSpec::client(
@@ -144,7 +160,11 @@ impl Server {
             entry.client = entry.client.clone().with_hosted_enabled(enabled);
             entry.hosted = enabled;
         }
-        entry.client.clone()
+        // Endpoints may have been added since this client was cached.
+        entry
+            .client
+            .clone()
+            .with_endpoints(config.endpoints.clone())
     }
 
     pub(super) async fn open(
@@ -288,18 +308,7 @@ impl Server {
             jobs: Mutex::new(JoinSet::new()),
         });
         if fresh && !HarnessRegistry::handles_model(&local.model) {
-            let weak = Arc::downgrade(&session);
-            let hooks = session
-                .extensions
-                .hooks
-                .clone()
-                .with_warning_handler(move |warning| {
-                    if let Some(s) = weak.upgrade() {
-                        s.note(&warning)
-                    }
-                })
-                .bind(&id);
-            if let Some(context) = hooks.session_start().await {
+            if let Some(context) = session.bound_hooks().session_start().await {
                 local.messages.push(AgentMessage::system(context))
             }
         }

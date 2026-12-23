@@ -138,6 +138,17 @@ struct TurnRecord {
     pending_commands: HashMap<String, String>,
 }
 
+/// ToolStart precedes bash validation and spawn. Only count errors with evidence
+/// of execution, including redacted output and timeouts.
+pub(crate) fn command_ran(output: &str, is_error: bool, metadata: &ToolResultMetadata) -> bool {
+    !is_error
+        || metadata.exit_code.is_some()
+        || output.starts_with("Command exit code ")
+        || output.starts_with("Command output withheld because ")
+        || output.starts_with("Command timed out.")
+        || output.starts_with("Failed to capture command output.")
+}
+
 impl TurnRecord {
     fn new(activity: Vec<SessionActivity>) -> Self {
         Self {
@@ -175,15 +186,7 @@ impl TurnRecord {
         }
         if let AgentLoopEvent::ToolEnd(_, output, is_error, call_id, _, metadata, _) = event {
             if let Some(command) = self.pending_commands.remove(&key(call_id)) {
-                // ToolStart precedes bash validation and spawn. Only count errors
-                // with evidence of execution, including redacted output and timeouts.
-                if !is_error
-                    || metadata.exit_code.is_some()
-                    || output.starts_with("Command exit code ")
-                    || output.starts_with("Command output withheld because ")
-                    || output.starts_with("Command timed out.")
-                    || output.starts_with("Failed to capture command output.")
-                {
+                if command_ran(output, *is_error, metadata) {
                     self.commands.push(command);
                 }
             }
@@ -603,7 +606,7 @@ pub(crate) async fn run_prompt_inner(
             extra = match submitted {
                 Ok(context) => context,
                 Err(e) => {
-                    hooks.error(&e).await;
+                    tokio::select! { _ = hooks.error(&e) => {}, _ = cancel.cancelled() => {} }
                     return Err(e);
                 }
             };
@@ -706,7 +709,9 @@ pub(crate) async fn run_prompt_inner(
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(80).collect());
+            .map(|line| line.chars().take(80).collect())
+            // An untitled session with no rounds counts as never prompted.
+            .or_else(|| request.content.has_images().then(|| "Image".into()));
     }
     let mut invocation_messages = std::mem::take(&mut session.messages);
     let continuing = text.trim().is_empty() && !request.content.has_images();
@@ -910,7 +915,7 @@ pub(crate) async fn run_prompt_inner(
                     let _ = save_session(store.clone(), session).await;
                 }
                 if let Some(h) = &hooks {
-                    h.error(&error.message).await;
+                    tokio::select! { _ = h.error(&error.message) => {}, _ = cancel.cancelled() => {} }
                 }
                 return Err(format!("{}: {error}", error.code));
             }

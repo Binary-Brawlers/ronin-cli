@@ -227,6 +227,11 @@ impl App<'_> {
             if value.is_empty() {
                 continue;
             }
+            // Leaving must not wait for a slow MCP server to start.
+            if matches!(value, "/exit" | "/quit") {
+                commit_user_prompt(screen, value);
+                return Ok(0);
+            }
             if self.extensions.is_none() {
                 let ext = match (&mut *loading).await {
                     Ok(ext) => ext,

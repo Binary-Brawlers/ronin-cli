@@ -361,6 +361,7 @@ impl AgentRunner {
     async fn child(
         &self,
         task: &Task,
+        share: Option<u64>,
         metadata: Arc<Mutex<ToolResultMetadata>>,
         cancel: &CancellationToken,
     ) -> Result<AgentLoopResult, String> {
@@ -430,7 +431,7 @@ impl AgentRunner {
         });
         let budget = Arc::new(CostBudget::child(
             self.budget.clone(),
-            agent.max_credits_micro,
+            agent.max_credits_micro.into_iter().chain(share).min(),
         ));
         let max_rounds = agent
             .max_rounds
@@ -551,11 +552,17 @@ impl AgentTool for AgentRunner {
         }));
         // A suspended parent must not consume the last permit needed by its children.
         let suspended = lock(&self.permit).take().is_some();
+        // Concurrent children cannot see each other's unreported spending, so split the budget.
+        let share = self
+            .budget
+            .remaining()
+            .filter(|_| input.parallel)
+            .map(|remaining| remaining / input.tasks.len().max(1) as u64);
         let results = stream::iter(input.tasks)
             .map(|task| {
                 let metadata = metadata.clone();
                 async move {
-                    match self.child(&task, metadata, cancel).await {
+                    match self.child(&task, share, metadata, cancel).await {
                         Ok(result) => json!({
                             "agent": task.agent, "description": task.description,
                             "final_text": result.final_text, "stop_reason": result.stop_reason
@@ -919,6 +926,10 @@ mod tests {
             8
         );
         let requests = lock(&fake.requests);
+        // Each of the four children may spend a quarter of the budget at most.
+        assert!(requests
+            .iter()
+            .all(|r| r.max_cost_micro.is_some_and(|cost| cost <= 25)));
         assert_eq!(requests.len(), 12);
         for request in requests.iter() {
             assert!(!request.tools.iter().any(|t| t.name == "ask_user"));

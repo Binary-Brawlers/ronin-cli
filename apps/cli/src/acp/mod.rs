@@ -5,6 +5,7 @@ use crate::{
     config::{load_config, PermissionMode, RoninConfig},
     extensions::Extensions,
     harness::HarnessRegistry,
+    hooks::BoundHooks,
     mcp::{McpServerSpec, McpTransport},
     permissions::PermissionController,
     storage::{user_home_dir, LocalSession, SessionLease, SessionStore},

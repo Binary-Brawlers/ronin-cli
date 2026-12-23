@@ -175,11 +175,13 @@ pub(super) struct Updates {
     plans: HashMap<String, Value>,
     cost: u64,
     usage: Option<u64>,
+    last_used: Option<u64>,
     needs_estimate: bool,
 }
 impl Updates {
     pub(super) fn flush(&mut self, s: &Session, model: &ModelSummary) {
         if let Some(used) = self.usage.take() {
+            self.last_used = Some(used);
             let mut line =
                 json!({"sessionUpdate":"usage_update","size":model.context_window,"used":used});
             let cost = self.cost as f64 / 1e6;
@@ -290,6 +292,12 @@ impl Updates {
                 )
             }
             Event::ToolEnd(_, output, failed, id, _, details, images) => {
+                // Subagents may spend during the last round, with no later RoundCost to report it.
+                // RoundCost totals already include this amount and replace it.
+                if let (None, Some(spent)) = (&meta, details.cost_micro.filter(|c| *c > 0)) {
+                    self.cost = self.cost.saturating_add(spent);
+                    self.usage = self.last_used;
+                }
                 let id = format!("{scope}{id}");
                 if let Some(input) = self.plans.remove(&id) {
                     if !failed {

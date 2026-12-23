@@ -867,6 +867,14 @@ async fn terminate_command(child: &mut tokio::process::Child, mut reason: String
             }
         }
     }
+    // Killing PowerShell alone would leave the programs it started running.
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("taskkill.exe")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .output()
+            .await;
+    }
     // The group signal may already have terminated the child. Always wait either way.
     let killed = child.kill().await;
     if let Err(error) = child.wait().await {

@@ -567,6 +567,23 @@ fn slow_probe_and_background_shell() {
 }
 
 #[test]
+fn hooks_can_block_init() {
+    let endpoint = Endpoint::new(vec![]);
+    let root = endpoint.home.path();
+    checked(fs::create_dir(root.join(".ronin")));
+    checked(fs::write(
+        root.join(".ronin/config.toml"),
+        "[[hooks]]\nevent='before_tool'\nmatcher='write_file'\ncommand='exit 2'\n",
+    ));
+    let mut c = Client::start(&endpoint, false, true);
+    let id = c.new_session(root);
+    c.prompt(1, &id, "/init");
+    // A permission request here would leave the response waiting.
+    assert!(c.response(1).get("error").is_some());
+    assert!(!root.join("RONIN.md").exists());
+}
+
+#[test]
 fn commands_and_resources() {
     let endpoint = Endpoint::new(vec![answer("ok")]);
     let root = endpoint.home.path();

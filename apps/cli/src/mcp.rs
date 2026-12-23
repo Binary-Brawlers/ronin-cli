@@ -387,6 +387,13 @@ async fn connect(
             if !valid_url(url) {
                 return Err("Expected an HTTP(S) URL without credentials".into());
             }
+            if !headers.is_empty()
+                && reqwest::Url::parse(url).is_ok_and(|url| crate::endpoints::sends_in_clear(&url))
+            {
+                return Err(
+                    "Refusing to send MCP headers over non-loopback HTTP. Use HTTPS.".into(),
+                );
+            }
             static TLS: Once = Once::new();
             TLS.call_once(|| {
                 let _ = rustls::crypto::ring::default_provider().install_default();

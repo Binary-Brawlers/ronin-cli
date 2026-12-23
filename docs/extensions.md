@@ -33,7 +33,7 @@ For CI, one endpoint can be set with environment variables only: `RONIN_ENDPOINT
 - Only user configuration and the environment can define endpoints. An `[endpoints]` table in a project's `ronin.toml` is ignored with a warning, and a stored key is tied to its URL, so a project cannot send your key to another host.
 - Keys are never sent over plain HTTP, except to the local machine, and redirects are not followed.
 - Requests are retried only after a failed connection, HTTP 429 or HTTP 503.
-- A budget needs a known cost. If the endpoint does not report one, set both prices for the model.
+- A budget needs a known cost. If the endpoint does not report one, set both prices for the model. With an input price, Ronin estimates the prompt's cost first and stops the run if the rest of the budget can't cover it.
 
 ## MCP servers
 
@@ -56,7 +56,7 @@ startup_timeout_seconds = 20
 tool_timeout_seconds = 120
 ```
 
-Servers can use stdio or streamable HTTP. `${NAME}` reads an environment variable in `args`, `env` and `headers`. Tools appear as `mcp__SERVER__TOOL`, and every call goes through the same permission checks as built-in tools. MCP tools are not available in Plan mode.
+Servers can use stdio or streamable HTTP. `${NAME}` reads an environment variable in `args`, `env` and `headers`. Tools appear as `mcp__SERVER__TOOL`, and every call goes through the same permission checks as built-in tools. MCP tools are not available in Plan mode. Headers are never sent over plain HTTP, except to the local machine.
 
 ## Trusting a project
 
@@ -122,6 +122,6 @@ max_credits: 0.5
 Look for correctness bugs first…
 ```
 
-`model` is optional. A subagent never gets more than its parent: tools, permission mode, rounds and budget can only be narrowed. Subagents can start their own subagents one level deep, and at most three run at once. List agents with `/agents` or `ronin agents list`.
+`model` is optional. A subagent never gets more than its parent: tools, permission mode, rounds and budget can only be narrowed. Parallel subagents split the remaining budget equally. Subagents can start their own subagents one level deep, and at most three run at once. List agents with `/agents` or `ronin agents list`.
 
 Hooks, MCP servers, skills and subagents do not apply to the `codex/`, `claude/` and `opencode/` models, which run their own tools. Ronin refuses to run those models while a `before_tool` hook is active, because it could not enforce it.

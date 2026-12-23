@@ -191,7 +191,7 @@ impl Session {
     }
 
     async fn command(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         args: &str,
         mut local: LocalSession,
@@ -282,6 +282,10 @@ impl Session {
                     Err(e) => return Err(invalid(e)),
                 };
                 let id = uuid::Uuid::new_v4().to_string();
+                let hooks = self.bound_hooks();
+                if let Err(e) = hooks.before_tool(tool.as_ref(), &args, &id, cancel).await {
+                    return Err(failure(e));
+                }
                 if !self
                     .approve(tool.as_ref(), &args, desc.as_ref(), &id, cancel)
                     .await
@@ -289,6 +293,9 @@ impl Session {
                     return Err(failure("Permission denied"));
                 }
                 let result = tool.execute(&args, cancel).await;
+                hooks
+                    .after_tool(tool.as_ref(), &args, &id, &result, cancel)
+                    .await;
                 if result.is_error {
                     return Err(failure(result.result));
                 }

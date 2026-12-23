@@ -425,7 +425,7 @@ impl EndpointClient {
     ) -> Result<reqwest::RequestBuilder, AgentLoopError> {
         let url = format!("{}/{path}", self.base.as_str().trim_end_matches('/'));
         let mut request = self.http.request(method, url);
-        let stored = if self.key.is_none() && !cfg!(test) {
+        let stored = if self.key.is_none() {
             let account = self.account.clone();
             match tokio::task::spawn_blocking(move || {
                 storage::endpoint_entry(&account).and_then(|entry| match entry.get_password() {
@@ -437,20 +437,16 @@ impl EndpointClient {
             .await
             {
                 Ok(Ok(value)) => value,
+                // Local servers rarely need a key, and hosts without a credential store must
+                // still reach them. A server that does need one answers with an auth error.
+                _ if self.base.scheme() == "http" => None,
                 _ => return Err(failure("endpoint_auth", storage::VAULT_ERROR)),
             }
         } else {
             None
         };
         if let Some(key) = self.key.as_ref().or(stored.as_ref()) {
-            let host = self.base.host_str().map_or("", |host| host);
-            if self.base.scheme() == "http"
-                && host != "localhost"
-                && !host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-            {
+            if sends_in_clear(&self.base) {
                 return Err(failure(
                     "endpoint_auth",
                     "Refusing to send an endpoint key over non-loopback HTTP. Use HTTPS.",
@@ -572,6 +568,17 @@ impl EndpointClient {
     }
 }
 
+/// Whether requests to this URL cross a network unencrypted.
+pub(crate) fn sends_in_clear(url: &Url) -> bool {
+    let host = url.host_str().map_or("", |host| host);
+    url.scheme() == "http"
+        && host != "localhost"
+        && !host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
@@ -663,11 +670,18 @@ fn request_body(
         model.output_price_per_million.filter(|price| *price > 0.0),
     ) {
         // USD per million tokens is also micro-USD per token.
-        let affordable = (budget as f64 / price).floor() as u32;
+        let prompt_tokens = crate::compaction::estimate(&request.messages, 1)
+            + body
+                .get("tools")
+                .map_or(0.0, |tools| tools.to_string().len() as f64 / 4.0);
+        let prompt_cost = model
+            .input_price_per_million
+            .map_or(0.0, |input| input * prompt_tokens);
+        let affordable = ((budget as f64 - prompt_cost).max(0.0) / price).floor() as u32;
         if affordable == 0 {
             return Err(failure(
                 "budget_exhausted",
-                "Remaining budget cannot pay for one output token.",
+                "Remaining budget cannot pay for the prompt and one output token.",
             ));
         }
         limit = Some(limit.map_or(affordable, |limit| limit.min(affordable)));
@@ -1039,7 +1053,11 @@ impl Round {
                         "Output limit reached during a tool call.",
                     ));
                 }
-                FinishReason::Complete
+                if has_calls {
+                    FinishReason::ToolCalls
+                } else {
+                    FinishReason::Complete
+                }
             }
             Some("tool_calls") => FinishReason::ToolCalls,
             Some("stop") | None if has_calls => FinishReason::ToolCalls,

@@ -824,7 +824,10 @@ pub(crate) fn handle_run_event(screen: &mut Screen, view: &mut TurnView, event: 
                 event,
                 AgentLoopEvent::ToolStart(..) | AgentLoopEvent::ToolEnd(..)
             ) {
-                handle_agent_event(screen, view, event)
+                // The parent's run_agents call is still the running tool.
+                let parent_tool = view.running_tool.clone();
+                handle_agent_event(screen, view, event);
+                view.running_tool = parent_tool;
             }
         }
         RunEvent::Agent(event) => handle_agent_event(screen, view, event),
