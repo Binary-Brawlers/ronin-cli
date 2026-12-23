@@ -228,8 +228,31 @@ enum PermissionCommands {
 
 const SETUP_HINT: &str = "run `ronin login`, or `ronin providers setup codex|claude|opencode`";
 
+/// Matches the usual main-thread stack on macOS and Linux.
+const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() {
+    // Windows gives the main thread only 1 MB, which a prompt run can overflow.
+    let cli_thread = std::thread::Builder::new()
+        .name("ronin".into())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(run_cli);
+    match cli_thread {
+        Ok(handle) => {
+            if handle.join().is_err() {
+                // The panic was already reported; keep Rust's usual panic exit code.
+                std::process::exit(101);
+            }
+        }
+        Err(error) => {
+            eprintln!("could not start Ronin: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_cli() {
     let cancel = CancellationToken::new();
     let mut stream = headless::Stream::default();
     let cli = match Cli::try_parse() {

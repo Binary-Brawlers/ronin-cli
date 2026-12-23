@@ -38,6 +38,27 @@ fn plain_and_redirect() {
     ));
     assert_eq!(run(&server, &[], 0).trim(), "hello");
 }
+/// Windows gives the main thread 1 MB, so a prompt must not depend on its size.
+#[cfg(unix)]
+#[test]
+fn prompt_runs_with_a_small_main_thread_stack() {
+    let server = Endpoint::new(vec![answer("hello")]);
+    let command = server.command();
+    let mut limited = std::process::Command::new("sh");
+    limited
+        .args(["-c", "ulimit -s 512 && exec \"$0\" -p work"])
+        .arg(command.get_program())
+        .env_clear();
+    for (name, value) in command.get_envs() {
+        if let Some(value) = value {
+            limited.env(name, value);
+        }
+    }
+    if let Some(directory) = command.get_current_dir() {
+        limited.current_dir(directory);
+    }
+    assert_eq!(verify(checked(limited.output()), 0).trim(), "hello");
+}
 #[test]
 fn default_denial() {
     let server = Endpoint::new(vec![write(), answer("done")]);
