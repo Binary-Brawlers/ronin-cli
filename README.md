@@ -10,9 +10,13 @@ Ronin is an open-source, terminal-native coding agent powered by multiple AI mod
 
 - Multi-model coding through OpenRouter-backed Ronin accounts
 - Bring-your-own Codex and Claude Code subscriptions, plus OpenCode providers
+- Any OpenAI-compatible endpoint, with no Ronin account needed
 - Resumable, branching local conversations
 - Manual, accept-edits, plan, and auto permission modes
 - Native file, search, patch, shell, web-search, and user-question tools
+- MCP servers, lifecycle hooks, skills, and custom agents with parallel subagents
+- An Agent Client Protocol (ACP) server for editors and other apps
+- Scripted runs with streaming JSON events and documented exit codes
 - Per-task round and credit budgets
 - Checksum-verified self-updates on macOS, Linux, and Windows
 - Local transcripts and OS-backed credential storage
@@ -60,11 +64,31 @@ The model namespaces are `codex/`, `claude/`, and `opencode/`. Native harnesses 
 
 This first command-adapter implementation uses the closest safe non-interactive equivalent for each Ronin permission mode. Manual denies provider actions that need an interactive approval, Plan is read-only, Auto requests the harness's automatic workspace permissions, and `--dangerously-skip-permissions` explicitly requests the provider's bypass mode. Exact capabilities can differ by harness; a future protocol bridge can surface per-tool native approval prompts inside Ronin.
 
+### Use your own endpoint
+
+Point Ronin at any server that implements streaming OpenAI-compatible Chat Completions:
+
+```sh
+export RONIN_ENDPOINT_URL=http://localhost:8000/v1
+export RONIN_ENDPOINT_MODEL=MODEL_ID
+ronin
+```
+
+Named endpoints, keys, prices, and limits go in `~/.ronin/config.toml`. See [Custom endpoints](docs/extensions.md#custom-endpoints).
+
+### Extend and automate
+
+- [Custom endpoints, MCP servers, hooks, skills and agents](docs/extensions.md)
+- [Editors and other apps over the Agent Client Protocol](docs/acp.md)
+- [Scripts and CI: flags, streaming JSON events and exit codes](docs/automation.md)
+
+### Sessions and configuration
+
 Resume the latest session with `ronin --continue`, choose a workspace session interactively with `ronin --resume`, or pass an exact ID with `ronin --resume <id>`. Session lifecycle operations are available under `ronin sessions`, including rename, fork, archive, unarchive, delete, restore, trash, empty-trash, and doctor commands.
 
 Stored “always allow” decisions can be inspected and removed with `ronin permissions list`, `ronin permissions revoke <id>`, and `ronin permissions reset --workspace`. Inside the interactive interface, `/diff` shows native file edits from the latest turn and `/undo` restores them when the files have not changed again.
 
-Configuration is loaded from `~/.ronin/config.toml`, then project `ronin.toml`, then `RONIN_*` environment variables. The default API is `https://chat-api.ronin.africa`; use `--api-url` or `RONIN_API_URL` for a self-hosted or development endpoint.
+Configuration is loaded from `~/.ronin/config.toml`, then project `ronin.toml`, then `RONIN_*` environment variables. The default API is `https://chat-api.ronin.africa`; use `--api-url` or `RONIN_API_URL` for a self-hosted or development Ronin API.
 
 ## Build from source
 

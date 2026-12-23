@@ -1,5 +1,79 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
+
+/// Text or ordered multimodal content. Text-only histories retain the legacy wire format.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl Serialize for MessageContent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Parts(parts) if self.has_images() => parts.serialize(serializer),
+            _ => serializer.serialize_str(&self.text()),
+        }
+    }
+}
+
+impl From<String> for MessageContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl MessageContent {
+    /// Concatenates text in order, omitting images.
+    pub fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Parts(parts) => Cow::Owned(
+                parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text { text } => Some(text.as_str()),
+                        ContentPart::Image { .. } => None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Whether sending this content requires image support.
+    pub fn has_images(&self) -> bool {
+        matches!(self, Self::Parts(parts) if parts.iter().any(|part| matches!(part, ContentPart::Image { .. })))
+    }
+}
+
+/// A text segment or a base64-encoded image.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text {
+        text: String,
+    },
+    Image {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        data: String,
+    },
+}
+
+/// Opaque provider fields for replay with the model that produced them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssistantReasoning {
+    pub model: String,
+    pub fields: Map<String, Value>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", tag = "role")]
@@ -7,23 +81,31 @@ pub enum AgentMessage {
     #[serde(rename = "system")]
     System { content: String },
     #[serde(rename = "user")]
-    User { content: String },
+    User { content: MessageContent },
     #[serde(rename = "assistant")]
     Assistant {
         content: String,
         #[serde(rename = "toolCalls", skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<AgentToolCall>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<AssistantReasoning>,
     },
     #[serde(rename = "tool")]
     Tool {
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
-        content: String,
+        content: MessageContent,
     },
 }
 
 impl AgentMessage {
-    pub fn user(content: impl Into<String>) -> Self {
+    /// Checks both user input and tool output for images.
+    pub fn has_images(&self) -> bool {
+        matches!(self, Self::User { content } | Self::Tool { content, .. } if content.has_images())
+    }
+
+    /// Builds a user turn from text or multimodal content.
+    pub fn user(content: impl Into<MessageContent>) -> Self {
         Self::User {
             content: content.into(),
         }
@@ -69,6 +151,8 @@ pub struct AgentCompletionRequest {
     pub max_cost_micro: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +212,10 @@ pub enum GenerationStreamEvent {
     Reasoning {
         text: String,
     },
+    /// Provider reasoning to retain on this generation's assistant message.
+    ReasoningData {
+        fields: Map<String, Value>,
+    },
     ToolCall {
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
@@ -180,6 +268,12 @@ pub struct ModelSummary {
     pub display_name: String,
     pub category: String,
     pub supports_tools: bool,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
     pub context_window: u64,
     #[serde(default)]
     pub credit_price_micro: Option<u64>,

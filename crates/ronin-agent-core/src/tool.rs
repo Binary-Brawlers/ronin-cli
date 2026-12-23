@@ -10,10 +10,24 @@ pub enum AgentToolKind {
     Interact,
     Edit,
     Shell,
+    /// A tool supplied by an external server.
+    External,
+    /// A task delegated to a child agent.
+    Delegate,
+}
+
+/// A base64-encoded image returned by a tool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolImage {
+    pub mime_type: String,
+    pub data: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct ToolResult {
+    /// Images in display order, following the text result.
+    pub images: Vec<ToolImage>,
     pub result: String,
     pub is_error: bool,
     pub metadata: ToolResultMetadata,
@@ -22,6 +36,9 @@ pub struct ToolResult {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResultMetadata {
+    /// Already charged to the shared budget by the child loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro: Option<u64>,
     pub exit_code: Option<i32>,
     pub truncated: bool,
     pub affected_paths: Vec<String>,
@@ -42,6 +59,7 @@ pub struct FileChange {
 impl ToolResult {
     pub fn ok(value: impl Into<String>) -> Self {
         Self {
+            images: vec![],
             result: value.into(),
             is_error: false,
             metadata: ToolResultMetadata::default(),
@@ -49,6 +67,7 @@ impl ToolResult {
     }
     pub fn error(value: impl Into<String>) -> Self {
         Self {
+            images: vec![],
             result: value.into(),
             is_error: true,
             metadata: ToolResultMetadata::default(),
@@ -73,6 +92,10 @@ pub trait AgentTool: Send + Sync {
         std::borrow::Cow::Owned(self.definition().name)
     }
     fn kind(&self) -> AgentToolKind;
+    /// Structured preview for clients that render file changes directly.
+    async fn proposed_change(&self, _args: &Value) -> Option<FileChange> {
+        None
+    }
     async fn describe_permission(
         &self,
         _args: &Value,
@@ -98,10 +121,34 @@ pub fn parse_tool_args(raw: &str) -> Result<Value, String> {
 
 #[async_trait]
 pub trait PermissionAuthorizer: Send + Sync {
+    /// Decides whether this call may run. The ID links any prompt to the request event.
     async fn authorize(
         &self,
         tool: &dyn AgentTool,
         args: &Value,
         description: Option<&ToolPermissionDescription>,
+        call_id: &str,
     ) -> bool;
+}
+
+/// Per-call policy and observation hooks.
+#[async_trait]
+pub trait ToolHooks: Send + Sync {
+    /// Returning an error blocks execution before permission is requested.
+    async fn before_tool(
+        &self,
+        tool: &dyn AgentTool,
+        args: &Value,
+        call_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), String>;
+    /// Observes the actual result, including execution failures.
+    async fn after_tool(
+        &self,
+        tool: &dyn AgentTool,
+        args: &Value,
+        call_id: &str,
+        result: &ToolResult,
+        cancel: &CancellationToken,
+    );
 }

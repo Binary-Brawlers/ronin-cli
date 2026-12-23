@@ -419,7 +419,7 @@ pub(crate) fn banner(screen: &mut Screen, info: &BannerInfo<'_>) {
 
 pub(crate) fn commit_help(screen: &mut Screen) {
     let theme = screen.theme;
-    let rows: [(&str, &str); 14] = [
+    let rows: [(&str, &str); 18] = [
         ("/help", "Show this help"),
         ("/model [id]", "Pick a model (searchable) or switch by id"),
         ("/models", "Browse every available model"),
@@ -429,6 +429,10 @@ pub(crate) fn commit_help(screen: &mut Screen) {
             "/clear",
             "Clear the conversation (keeps project instructions)",
         ),
+        ("/mcp", "List MCP servers"),
+        ("/skills", "List skills to run with /<skill>"),
+        ("/agents", "List available agents"),
+        ("/effort", "Choose a reasoning effort level"),
         ("/compact", "Summarize the context to free space"),
         ("/diff", "Show file changes from the latest turn"),
         ("/undo", "Undo file changes from the latest turn"),
@@ -477,9 +481,17 @@ pub(crate) fn commit_change_diff(screen: &mut Screen, diff: &str) {
 /// Semantic label for a tool name, covering Ronin's built-in tools and the
 /// differently named tools reported by native harnesses.
 pub(crate) fn tool_label(name: &str) -> String {
+    if name == "run_agents" {
+        return "Delegate".into();
+    }
+    if name.starts_with("mcp__") {
+        return format!("MCP {}", sanitize_terminal_text(name));
+    }
     let lower = name.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
-    let label = if has(&["ask", "question"]) {
+    let label = if name == "update_plan" {
+        "Plan"
+    } else if has(&["ask", "question"]) {
         "Ask"
     } else if has(&["grep", "glob", "search", "list", "find"]) {
         "Search"
@@ -535,15 +547,47 @@ fn commit_tool_start(screen: &mut Screen, name: &str, args: &str) -> String {
     let label = tool_label(name);
     let style = tool_style(&label, &theme);
     let room = screen.width().saturating_sub(display_width(&label) + 6);
-    screen.commit(vec![
+    let mut plan = Vec::new();
+    if name == "update_plan" {
+        if let Ok(value) = serde_json::from_str::<Value>(args) {
+            if let Some(entries) = value["entries"].as_array() {
+                for entry in entries {
+                    let Some(content) = entry["content"].as_str() else {
+                        continue;
+                    };
+                    let mark = match entry["status"].as_str() {
+                        Some("completed") => "✓",
+                        Some("in_progress") => "▶",
+                        _ => "○",
+                    };
+                    let text = sanitize_terminal_text(content).replace('\n', " ");
+                    plan.push(Line::from(Span::styled(
+                        format!(
+                            "  {mark} {}",
+                            truncate_display(&text, screen.width().saturating_sub(4))
+                        ),
+                        theme.text,
+                    )));
+                }
+            }
+        }
+    }
+    let summary = if name == "update_plan" {
+        String::new()
+    } else {
+        tool_args_summary(args)
+    };
+    let mut lines = vec![
         Line::default(),
         Line::from(vec![
             Span::styled("● ", style),
             Span::styled(label.as_str(), style.add_modifier(Modifier::BOLD)),
             Span::raw("  "),
-            Span::styled(truncate_display(&tool_args_summary(args), room), theme.text),
+            Span::styled(truncate_display(&summary, room), theme.text),
         ]),
-    ]);
+    ];
+    lines.extend(plan);
+    screen.commit(lines);
     format!("Running {label}")
 }
 
@@ -774,6 +818,15 @@ pub(crate) fn close_segment(screen: &mut Screen, view: &mut TurnView) {
 
 pub(crate) fn handle_run_event(screen: &mut Screen, view: &mut TurnView, event: RunEvent) {
     match event {
+        RunEvent::Started { .. } => {}
+        RunEvent::Subagent { event, .. } => {
+            if matches!(
+                event,
+                AgentLoopEvent::ToolStart(..) | AgentLoopEvent::ToolEnd(..)
+            ) {
+                handle_agent_event(screen, view, event)
+            }
+        }
         RunEvent::Agent(event) => handle_agent_event(screen, view, event),
         RunEvent::Warning(warning) => {
             close_segment(screen, view);
@@ -789,8 +842,15 @@ pub(crate) fn handle_run_event(screen: &mut Screen, view: &mut TurnView, event: 
             );
             view.compacting = Some(model);
         }
-        RunEvent::CompactionCompleted { cost_micro, .. } => {
+        RunEvent::CompactionCompleted {
+            cost_micro,
+            succeeded,
+            ..
+        } => {
             view.compacting = None;
+            if !succeeded {
+                return;
+            }
             note_with(
                 screen,
                 "↻ ",
@@ -838,7 +898,17 @@ fn handle_agent_event(screen: &mut Screen, view: &mut TurnView, event: AgentLoop
             view.running_tool = Some(commit_tool_start(screen, &name, &args));
             view.tool_started.insert(call_id, Instant::now());
         }
-        AgentLoopEvent::ToolEnd(_, result, is_error, call_id, reported_ms, metadata) => {
+        AgentLoopEvent::ToolRequested { .. } => {}
+        AgentLoopEvent::ToolRejected {
+            call_id, reason, ..
+        } => {
+            // Cancellation can arrive just after the card was opened.
+            if view.tool_started.remove(&call_id).is_some() {
+                view.running_tool = None;
+                commit_tool_end(screen, &reason, true, 0, &[]);
+            }
+        }
+        AgentLoopEvent::ToolEnd(_, result, is_error, call_id, reported_ms, metadata, _) => {
             view.running_tool = None;
             let elapsed_ms = match view.tool_started.remove(&call_id) {
                 Some(started) => match u64::try_from(started.elapsed().as_millis()) {
@@ -1189,6 +1259,7 @@ mod tests {
             AgentMessage::Assistant {
                 content: "reply".into(),
                 tool_calls: None,
+                reasoning: None,
             },
             AgentMessage::user("two"),
         ];

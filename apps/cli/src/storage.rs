@@ -201,6 +201,21 @@ fn keychain_account(home: &Path, api_url: &str) -> String {
     format!("api-{}", hex(&digest[..12]))
 }
 
+/// Endpoint credentials have a separate namespace from hosted refresh tokens.
+pub(crate) fn endpoint_account(home: &Path, name: &str, base_url: &str) -> String {
+    format!("endpoint-{name}-{}", keychain_account(home, base_url))
+}
+
+pub(crate) const VAULT_ERROR: &str =
+    "Endpoint credential store unavailable. Use api_key_env instead.";
+
+pub(crate) fn endpoint_entry(account: &str) -> Result<keyring::Entry, String> {
+    if !KEYCHAIN_ENABLED {
+        return Err(VAULT_ERROR.into());
+    }
+    keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|_| VAULT_ERROR.into())
+}
+
 /// Pre-scoping vault account, keyed by API URL only.
 fn legacy_keychain_account(api_url: &str) -> String {
     format!("api-{}", url_key(api_url))
@@ -338,6 +353,13 @@ pub struct SessionSummary {
     pub title: Option<String>,
     #[serde(default)]
     pub archived_at: Option<DateTime<Utc>>,
+}
+
+impl SessionSummary {
+    /// Opened, but never prompted. Protocol clients create these while probing.
+    pub fn is_unused(&self) -> bool {
+        self.rounds == 0 && self.title.is_none()
+    }
 }
 
 /// Reads only a record's `version`; serde skips every other field without
@@ -668,11 +690,15 @@ impl SessionStore {
             .filter(|session| session.archived_at.is_none())
             .collect()
     }
-    /// Newest non-archived session for `cwd`. Only the winning record's
+    /// Newest non-archived session for `cwd`, preferring one that was actually
+    /// used over sessions that were only opened. Only the winning record's
     /// transcript is deserialized; a record whose metadata reads but whose
     /// full body does not is skipped, matching [`Self::list`].
     pub fn latest(&self, cwd: &Path) -> Option<LocalSession> {
-        summaries_in(&self.dir(), Some(cwd))
+        let mut candidates = summaries_in(&self.dir(), Some(cwd));
+        // The sort is stable, so each group stays newest first.
+        candidates.sort_by_key(|(_, summary)| summary.is_unused());
+        candidates
             .into_iter()
             .filter(|(_, summary)| summary.archived_at.is_none())
             .find_map(|(id, _)| self.load(&id).ok())
@@ -1057,6 +1083,70 @@ pub(crate) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), st
 mod tests {
     use super::*;
     use ronin_agent_core::AgentMessage;
+
+    #[test]
+    fn loads_legacy_string_messages_from_v2_and_v3() {
+        for raw in [
+            r#"{"version":2,"id":"old","cwd":"/tmp","model":"m","providerSessionId":"p","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}],"costMicro":0,"rounds":1,"state":"completed","createdAt":"2025-01-01T00:00:00Z","updatedAt":"2025-01-01T00:00:00Z"}"#,
+            r#"{"version":3,"id":"old","cwd":"/tmp","model":"m","providerSessionId":"p","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}],"costMicro":0,"rounds":1,"state":"completed","createdAt":"2025-01-01T00:00:00Z","updatedAt":"2025-01-01T00:00:00Z","modelHistory":["m"],"compactionCount":0}"#,
+        ] {
+            let session = match parse_session_str("old", raw) {
+                Ok(session) => session,
+                Err(error) => panic!("{error}"),
+            };
+            assert_eq!(session.version, 3);
+            assert_eq!(
+                session.messages,
+                [
+                    AgentMessage::user("hi"),
+                    AgentMessage::Assistant {
+                        content: "hello".into(),
+                        tool_calls: None,
+                        reasoning: None
+                    }
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn session_preserves_images_and_reasoning() {
+        use ronin_agent_core::{AssistantReasoning, ContentPart, MessageContent};
+        let Ok(home) = tempfile::tempdir() else {
+            panic!("tempdir")
+        };
+        let store = SessionStore::new(home.path());
+        let messages = vec![
+            AgentMessage::user(MessageContent::Parts(vec![
+                ContentPart::Text {
+                    text: "view".into(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: "YQ==".into(),
+                },
+            ])),
+            AgentMessage::Assistant {
+                content: "reply".into(),
+                tool_calls: None,
+                reasoning: Some(AssistantReasoning {
+                    model: "m".into(),
+                    fields: serde_json::Map::from_iter([(
+                        "opaque".into(),
+                        serde_json::json!(["test"]),
+                    )]),
+                }),
+            },
+        ];
+        let Ok(session) = store.create(home.path(), "m", messages.clone()) else {
+            panic!("create session")
+        };
+        let Ok(saved) = store.load(&session.id) else {
+            panic!("load session")
+        };
+        assert_eq!(saved.version, 3);
+        assert_eq!(saved.messages, messages);
+    }
 
     #[test]
     fn fork_resets_accounting_and_trash_is_recoverable() {
@@ -1558,6 +1648,22 @@ mod tests {
         assert!(store
             .list_trash_summaries(Some(workspace.path()))
             .is_empty());
+    }
+
+    #[test]
+    fn latest_prefers_a_used_session_over_a_newer_empty_one() {
+        let home = temp_dir();
+        let workspace = temp_dir();
+        let store = SessionStore::new(home.path());
+        let used = create_session(&store, workspace.path());
+        let empty = create_session(&store, workspace.path());
+        edit_record(&store, &used.id, |value| {
+            set_field(value, "title", "Real work".into());
+        });
+        edit_record(&store, &empty.id, |value| {
+            set_field(value, "updatedAt", "2031-01-01T00:00:00Z".into());
+        });
+        assert!(matches!(store.latest(workspace.path()), Some(session) if session.id == used.id));
     }
 
     #[test]

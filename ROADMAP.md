@@ -14,16 +14,22 @@ This roadmap records the planned release sequence after v0.3.0. It is a living d
 
 ## v0.5 — Extensibility
 
-- [ ] Add MCP server configuration, discovery, testing, and permission-aware tool execution.
-- [ ] Add lifecycle hooks for session, prompt, tool, edit, stop, and error events.
-- [ ] Add streaming JSON output for editor, CI, and automation integrations.
-- [ ] Add automation controls for maximum rounds and explicitly allowed tools.
+Released as part of v1.0.0.
+
+- [x] Add MCP server configuration, discovery, testing, and permission-aware tool execution.
+- [x] Add lifecycle hooks for session, prompt, tool, edit, stop, and error events.
+- [x] Add streaming JSON output for editor, CI, and automation integrations.
+- [x] Add automation controls for maximum rounds and explicitly allowed tools.
+- [x] Support OpenAI-compatible endpoints without a Ronin account.
+- [x] Add an Agent Client Protocol server for editors and other apps.
 
 ## v0.6 — Intelligence and autonomy
 
-- [ ] Add project and user skills.
-- [ ] Add custom agents with scoped prompts, tools, models, budgets, and permissions.
-- [ ] Add isolated subagent execution and optional parallel delegation.
+The checked items were released as part of v1.0.0.
+
+- [x] Add project and user skills.
+- [x] Add custom agents with scoped prompts, tools, models, budgets, and permissions.
+- [x] Add isolated subagent execution and optional parallel delegation.
 - [ ] Add LSP-backed symbol navigation, references, and diagnostics.
 - [ ] Add isolated Git worktrees and stronger OS-level sandbox profiles.
 

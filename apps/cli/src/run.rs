@@ -1,13 +1,16 @@
 use crate::{
+    agents::AgentRunner, compaction::estimate, extensions::Extensions, frontmatter::matches_tool,
+};
+use crate::{
     client::RoninApiClient,
     config::{PermissionMode, RoninConfig},
     context::initial_messages,
     permissions::{resolve_permission_mode, PermissionController},
     storage::{user_home_dir, LocalSession, SessionActivity, SessionState, SessionStore},
 };
-use futures::StreamExt;
 use ronin_agent_core::*;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     path::Path,
@@ -16,8 +19,32 @@ use std::{
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
+/// Invocation-specific restrictions inherited by delegated runs.
+#[derive(Clone, Default)]
+pub struct RunLimits {
+    /// Override the configured round limit.
+    pub max_rounds: Option<u32>,
+    /// Exact names and trailing wildcard patterns, applied before delegation.
+    pub allowed_tools: Option<Vec<String>>,
+}
+impl RunLimits {
+    fn allows(&self, name: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|patterns| patterns.iter().any(|p| matches_tool(p, name)))
+    }
+}
+
+/// One prompt or resumed generation.
 pub struct RunRequest<'a> {
-    pub prompt: &'a str,
+    /// Workspace integrations loaded once by the caller.
+    pub extensions: Option<Arc<Extensions>>,
+    /// Tool visibility and generation limits for this invocation.
+    pub limits: RunLimits,
+    /// New user input, empty when resuming a generation.
+    pub content: MessageContent,
+    /// Optional model-specific reasoning effort for this turn.
+    pub reasoning_effort: Option<String>,
     pub model: &'a str,
     pub max_credits: Option<f64>,
     pub dangerous: bool,
@@ -40,12 +67,26 @@ pub struct RunWarning {
 
 #[derive(Debug, Clone)]
 pub enum RunEvent {
+    Started {
+        session_id: String,
+        model: String,
+        cwd: String,
+        permission_mode: PermissionMode,
+        tools: Vec<String>,
+    },
+    Subagent {
+        agent: String,
+        run_id: String,
+        parent_call_id: String,
+        event: AgentLoopEvent,
+    },
     Agent(AgentLoopEvent),
     Warning(RunWarning),
     CompactionStarted {
         model: String,
     },
     CompactionCompleted {
+        succeeded: bool,
         model: String,
         cost_micro: u64,
     },
@@ -65,6 +106,7 @@ pub struct RunOutcome {
     pub file_changes: Vec<FileChange>,
     pub affected_paths: Vec<String>,
     pub commands: Vec<String>,
+    pub denied_tools: Vec<String>,
 }
 
 fn publish(tx: &Option<mpsc::UnboundedSender<RunEvent>>, event: RunEvent) {
@@ -92,6 +134,7 @@ struct TurnRecord {
     affected_paths: Vec<String>,
     /// Every bash command that ran this turn, including ones that failed.
     commands: Vec<String>,
+    denied_tools: Vec<String>,
     pending_commands: HashMap<String, String>,
 }
 
@@ -104,18 +147,34 @@ impl TurnRecord {
     }
 
     fn record(&mut self, event: &AgentLoopEvent) {
+        self.record_scoped("", event)
+    }
+    fn record_scoped(&mut self, scope: &str, event: &AgentLoopEvent) {
+        let key = |id: &str| {
+            if scope.is_empty() {
+                id.to_owned()
+            } else {
+                format!("{scope}/{id}")
+            }
+        };
+        if let AgentLoopEvent::ToolRejected {
+            name, denied: true, ..
+        } = event
+        {
+            self.denied_tools.push(name.clone());
+        }
         if let AgentLoopEvent::ToolStart(name, arguments, call_id) = event {
             if name == "bash" {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
                     if let Some(command) = value.get("command").and_then(|v| v.as_str()) {
                         self.pending_commands
-                            .insert(call_id.clone(), command.to_owned());
+                            .insert(key(call_id), command.to_owned());
                     }
                 }
             }
         }
-        if let AgentLoopEvent::ToolEnd(_, output, is_error, call_id, _, metadata) = event {
-            if let Some(command) = self.pending_commands.remove(call_id) {
+        if let AgentLoopEvent::ToolEnd(_, output, is_error, call_id, _, metadata, _) = event {
+            if let Some(command) = self.pending_commands.remove(&key(call_id)) {
                 // ToolStart precedes bash validation and spawn. Only count errors
                 // with evidence of execution, including redacted output and timeouts.
                 if !is_error
@@ -128,7 +187,9 @@ impl TurnRecord {
                     self.commands.push(command);
                 }
             }
-            if !is_error {
+            // The outer delegate aggregates changes in execution order, before
+            // concurrent after-hooks can reorder the child ToolEnd events.
+            if !is_error && scope.is_empty() {
                 for path in &metadata.affected_paths {
                     if !self.affected_paths.contains(path) {
                         self.affected_paths.push(path.clone());
@@ -140,19 +201,29 @@ impl TurnRecord {
             }
         }
         let entry = match event {
-            AgentLoopEvent::ToolEnd(name, output, is_error, call_id, _, _metadata) => {
-                Some(SessionActivity {
-                    id: call_id.clone(),
-                    kind: "tool".into(),
-                    label: format!(
-                        "{} {}",
-                        if *is_error { "Failed" } else { "Completed" },
-                        name
-                    ),
-                    detail: output.chars().take(24_000).collect(),
-                    created_at: chrono::Utc::now().to_rfc3339(),
-                })
-            }
+            AgentLoopEvent::ToolEnd(name, output, is_error, call_id, ..) => Some(SessionActivity {
+                id: key(call_id),
+                kind: "tool".into(),
+                label: format!(
+                    "{} {}",
+                    if *is_error { "Failed" } else { "Completed" },
+                    name
+                ),
+                detail: output.chars().take(24_000).collect(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            }),
+            AgentLoopEvent::ToolRejected {
+                name,
+                call_id,
+                reason,
+                ..
+            } => Some(SessionActivity {
+                id: key(call_id),
+                kind: "tool".into(),
+                label: format!("Failed {name}"),
+                detail: reason.chars().take(24_000).collect(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            }),
             AgentLoopEvent::Citation(source) => Some(SessionActivity {
                 id: uuid::Uuid::new_v4().to_string(),
                 kind: "citation".into(),
@@ -246,15 +317,103 @@ async fn save_session(
     }
 }
 
+fn remove_denied_tools(tools: &mut Vec<DynTool>, denied: &[String]) {
+    tools.retain(|tool| {
+        let name = tool.name();
+        !denied.iter().any(|entry| entry.as_str() == name)
+    });
+}
+
+// The core loop only knows reported usage. Check the completed tool group
+// before the next request so a missing usage field cannot disable compaction.
+struct EndpointTurn {
+    client: RoninApiClient,
+    window: u64,
+    missing_usage: Arc<AtomicBool>,
+}
+#[async_trait::async_trait]
+impl CompletionClient for EndpointTurn {
+    async fn create_completion(
+        &self,
+        request: AgentCompletionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<CompletionStream, AgentLoopError> {
+        use futures::StreamExt;
+        if request.session_id.is_none() {
+            return self.client.create_completion(request, cancel).await;
+        }
+        if self.missing_usage.load(Ordering::Relaxed)
+            && estimate(&request.messages, self.window) >= 0.9
+        {
+            return Err(AgentLoopError::new(
+                "context_length_exceeded",
+                "Estimated context limit reached.",
+                false,
+            ));
+        }
+        let mut stream = match self.client.create_completion(request, cancel).await {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        let flag = self.missing_usage.clone();
+        stream.events = Box::pin(stream.events.inspect(move |event| {
+            if let Ok(GenerationStreamEvent::Done { usage, .. }) = event {
+                flag.store(usage.is_none(), Ordering::Relaxed)
+            }
+        }));
+        Ok(stream)
+    }
+    async fn resume_completion(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<CompletionStream, AgentLoopError> {
+        self.client.resume_completion(id, cancel).await
+    }
+    async fn stop_generation(&self, id: &str) -> Result<(), AgentLoopError> {
+        self.client.stop_generation(id).await
+    }
+}
+
+/// Execute a turn with cooperative cancellation and durable checkpoints.
 pub async fn run_prompt(
     client: RoninApiClient,
     config: &RoninConfig,
     store: Arc<SessionStore>,
     request: RunRequest<'_>,
 ) -> Result<RunOutcome, String> {
-    let selected = match client.resolve_model(request.model).await {
+    run_prompt_inner(client, config, store, request, None).await
+}
+
+// ACP owns the lease from session creation through close, including between turns.
+pub(crate) async fn run_prompt_inner(
+    client: RoninApiClient,
+    config: &RoninConfig,
+    store: Arc<SessionStore>,
+    request: RunRequest<'_>,
+    lease: Option<&crate::storage::SessionLease>,
+) -> Result<RunOutcome, String> {
+    let cancel = request
+        .cancel
+        .clone()
+        .map_or_else(CancellationToken::new, |v| v);
+    let native = crate::harness::HarnessRegistry::handles_model(request.model);
+    let extensions = request.extensions.as_ref();
+    if native
+        && (request.limits.allowed_tools.is_some()
+            || extensions.is_some_and(|ext| ext.hooks.has_before_tool()))
+    {
+        return Err(
+            "Native harness models cannot enforce --allowed-tools or before_tool hooks.".into(),
+        );
+    }
+    let resolution = tokio::select! {
+        _ = cancel.cancelled() => return Err("Cancelled".into()),
+        model = client.resolve_model(request.model) => model,
+    };
+    let selected = match resolution {
         Ok(Some(model)) if model.supports_tools => model,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(format!("{}: {error}", error.code)),
         Ok(_) => {
             return Err(format!(
                 "Model {} is unavailable or does not support tools.",
@@ -262,6 +421,18 @@ pub async fn run_prompt(
             ))
         }
     };
+    if !selected.supports_images
+        && (request.content.has_images()
+            || request
+                .session
+                .as_ref()
+                .is_some_and(|session| session.messages.iter().any(AgentMessage::has_images)))
+    {
+        return Err(format!(
+            "Model {} does not support images. Pick a model with image support.",
+            selected.model_id
+        ));
+    }
     let mode = resolve_permission_mode(config.permission_mode, request.dangerous);
     // Scope the harness workspace and policy to this run instead of mutating
     // the registry shared with concurrent runs.
@@ -275,18 +446,72 @@ pub async fn run_prompt(
         None => Arc::new(UnavailableQuestioner),
     };
     tools.push(create_ask_user_tool(questioner));
-    if mode != PermissionMode::Plan {
+    tools.push(create_update_plan_tool());
+    // ACP requests can change mode after the tool list is sent. Its authorizer
+    // enforces the current policy on each call, including delegated calls.
+    let live_policy = lease.is_some() && request.authorizer.is_some();
+    if mode != PermissionMode::Plan || live_policy {
         match create_mutation_tools(request.cwd) {
             Ok(mutation_tools) => tools.extend(mutation_tools),
             Err(error) => return Err(error),
         }
-        match create_bash_tool(request.cwd) {
+        let shell = if live_policy {
+            create_session_bash_tool(request.cwd)
+        } else {
+            create_bash_tool(request.cwd)
+        };
+        match shell {
             Ok(bash) => tools.push(bash),
             Err(error) => return Err(error),
         }
     }
 
+    let custom = selected.model_id.starts_with("custom/");
+    if let Some(ext) = extensions.filter(|_| !native) {
+        if mode != PermissionMode::Plan || live_policy {
+            tools.extend(ext.mcp.tools());
+        }
+        tools.extend(ext.skills.tool());
+    }
+    tools.retain(|t| request.limits.allows(&t.name()));
+    tools.sort_by_key(|t| t.name().into_owned());
+    let delegate = extensions.is_some()
+        && !native
+        && request.limits.allows("run_agents")
+        && !config.denied_tools.iter().any(|n| n == "run_agents");
+    remove_denied_tools(&mut tools, &config.denied_tools);
+    if !custom && tools.len() + usize::from(delegate) > 64 {
+        return Err("Hosted models support at most 64 tools. Limit the selected tools.".into());
+    }
+
     let mut warnings = Vec::new();
+    // Repeating a notice on every turn of one session would only be noise.
+    let is_first_turn_with_model = request
+        .session
+        .as_ref()
+        .is_none_or(|session| session.model != request.model || session.rounds == 0);
+    let ignores_extensions = native && extensions.is_some_and(|ext| ext.has_configured_entries());
+    if is_first_turn_with_model
+        && (ignores_extensions || config.endpoints.unlisted(request.model).await)
+    {
+        let warning = if native {
+            RunWarning {
+                code:"native_extensions_unavailable".into(),
+                message: "Native harness models manage their own tools. Hooks, MCP, skills and subagents are unavailable.".into(),
+            }
+        } else {
+            RunWarning {
+                code: "endpoint_model_unlisted".into(),
+                message: format!(
+                    "{} is unlisted. Assuming a context window of {} tokens.",
+                    request.model, selected.context_window
+                ),
+            }
+        };
+        publish(&request.event_tx, RunEvent::Warning(warning.clone()));
+        warnings.push(warning);
+    }
+    let fresh = request.session.is_none();
     let (mut messages, context_warning) = if request.session.is_some() {
         (vec![], None)
     } else {
@@ -311,8 +536,7 @@ pub async fn run_prompt(
             Err(error) => return Err(error.to_string()),
         },
     };
-    let external_harness = crate::harness::HarnessRegistry::handles_model(&selected.model_id);
-    if external_harness {
+    if native || custom || session.model.starts_with("custom/") {
         // Native harnesses persist and resume their own sessions. A Ronin
         // generation id is only attachable to the hosted SSE transport.
         session.active_generation_id = None;
@@ -320,7 +544,7 @@ pub async fn run_prompt(
     // The OS lock guarantees no live client holds this lease, so an owner
     // sidecar left by a crashed process is reclaimed instead of locking the
     // user out of the session forever.
-    let _run_lease = if request.source == "cli" {
+    let _run_lease = if request.source == "cli" && lease.is_none() {
         match store.acquire_lease(&session.id, "cli", env!("CARGO_PKG_VERSION"), true) {
             Ok(lease) => Some(lease),
             Err(_) => return Err("This session is owned by another Ronin client. Open it there or start a new session.".to_string()),
@@ -329,99 +553,166 @@ pub async fn run_prompt(
         None
     };
     let invocation_start_cost = session.cost_micro;
-    let switching_smaller = if !external_harness && session.model != request.model {
-        match client.resolve_model(&session.model).await {
-            Ok(Some(prior)) => selected.context_window < prior.context_window,
-            Ok(None) | Err(_) => false,
-        }
-    } else {
-        false
-    };
-    let used_tokens = session
-        .last_usage
-        .as_ref()
-        .map(|usage| usage.input_tokens + usage.output_tokens);
-    let switch_needs_compaction = switching_smaller
-        && match used_tokens {
-            Some(tokens) => tokens as f64 / selected.context_window as f64 >= 0.8,
-            None => session
-                .messages
-                .iter()
-                .filter(|message| matches!(message, AgentMessage::User { .. }))
-                .nth(1)
-                .is_some(),
-        };
-    let context_nearly_full = session
-        .context_percent
-        .is_some_and(|percent| percent >= 0.8);
-    if !external_harness && (context_nearly_full || switch_needs_compaction) {
-        let internal = match config.internal_model.as_deref() {
-            Some(id) if id != request.model => match client.resolve_model(id).await {
-                Ok(Some(model)) => model.model_id,
-                Ok(None) | Err(_) => selected.model_id.clone(),
-            },
-            _ => selected.model_id.clone(),
-        };
-        if config.internal_model.as_deref() != Some(&internal) {
-            let warning = RunWarning {
-                code: "internal_model_fallback".into(),
-                message: format!("No eligible internal_model is configured; using {internal}."),
-            };
-            publish(&request.event_tx, RunEvent::Warning(warning.clone()));
-            warnings.push(warning);
-        }
-        publish(
-            &request.event_tx,
-            RunEvent::CompactionStarted {
-                model: internal.clone(),
-            },
-        );
-        let before = session.cost_micro;
-        let remaining_compaction_budget = request
-            .max_credits
-            .or(config.max_credits)
-            .map(|cap| cap - (session.cost_micro - invocation_start_cost) as f64 / 1_000_000.0);
-        session = match compact_session(
-            &client,
-            &store,
-            session,
-            &internal,
-            remaining_compaction_budget,
-        )
-        .await
-        {
-            Ok(session) => session,
-            Err(error) => return Err(error),
-        };
-        publish(
-            &request.event_tx,
-            RunEvent::CompactionCompleted {
-                model: internal,
-                cost_micro: session.cost_micro.saturating_sub(before),
-            },
-        );
+    let mut names: Vec<_> = tools.iter().map(|tool| tool.name().into_owned()).collect();
+    if delegate {
+        names.push("run_agents".into())
     }
-    let invocation_spent_micro = session.cost_micro.saturating_sub(invocation_start_cost);
-    let invocation_cap_micro = request
+    publish(
+        &request.event_tx,
+        RunEvent::Started {
+            session_id: session.id.clone(),
+            model: selected.model_id.clone(),
+            cwd: request.cwd.display().to_string(),
+            permission_mode: mode,
+            tools: names,
+        },
+    );
+    let active = extensions.filter(|_| !native);
+    let hook_tx = request.event_tx.clone();
+    let hooks = active.filter(|e| !e.hooks.is_empty()).map(|ext| {
+        ext.hooks
+            .clone()
+            .with_warning_handler(move |message| {
+                publish(
+                    &hook_tx,
+                    RunEvent::Warning(RunWarning {
+                        code: "hook_warning".into(),
+                        message,
+                    }),
+                )
+            })
+            .bind(&session.id)
+    });
+    let mut extra = None;
+    if let Some(hooks) = &hooks {
+        if fresh {
+            let context = tokio::select! {
+                _ = cancel.cancelled() => return Err("Cancelled".into()),
+                context = hooks.session_start() => context,
+            };
+            if let Some(context) = context {
+                session.messages.push(AgentMessage::system(context));
+            }
+        }
+        if !request.content.text().is_empty() || request.content.has_images() {
+            let prompt = request.content.text();
+            let submitted = tokio::select! {
+                _ = cancel.cancelled() => return Err("Cancelled".into()),
+                result = hooks.prompt_submit(&prompt) => result,
+            };
+            extra = match submitted {
+                Ok(context) => context,
+                Err(e) => {
+                    hooks.error(&e).await;
+                    return Err(e);
+                }
+            };
+        }
+    }
+    const SKILLS: &str = "[RONIN_SKILLS]\n";
+    session
+        .messages
+        .retain(|m| !matches!(m,AgentMessage::System{content} if content.starts_with(SKILLS)));
+    if tools.iter().any(|t| t.name() == "load_skill") {
+        if let Some(section) = active.and_then(|e| e.skills.prompt_section()) {
+            session
+                .messages
+                .insert(0, AgentMessage::system(format!("{SKILLS}{section}")));
+        }
+    }
+    if session.pending_turn_base.is_some() {
+        session.pending_turn_base = session
+            .messages
+            .iter()
+            .rposition(|m| matches!(m, AgentMessage::User { .. }));
+    }
+    let system: Vec<_> = session
+        .messages
+        .iter()
+        .filter(|m| is_project_instruction(m))
+        .filter_map(|m| match m {
+            AgentMessage::System { content } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    let cap_micro = request
         .max_credits
         .or(config.max_credits)
         .map(|value| (value * 1_000_000.0).round() as u64);
-    if invocation_cap_micro.is_some_and(|cap| invocation_spent_micro >= cap) {
-        return Err("The invocation credit budget was exhausted by context compaction.".into());
+    let budget = Arc::new(CostBudget::new(cap_micro));
+    let window = selected.context_window;
+    let compact = |snapshot: LocalSession| {
+        let client = &client;
+        let store = &store;
+        let cancel = &cancel;
+        let budget = &budget;
+        let tx = &request.event_tx;
+        async move {
+            let internal = match config.internal_model.as_deref() {
+                Some(id)
+                    if id != request.model
+                        && matches!(
+                            tokio::select! {_=cancel.cancelled()=>return Err("Cancelled".into()),resolved=client.resolve_model(id)=>resolved},
+                            Ok(Some(_))
+                        ) =>
+                {
+                    id
+                }
+                _ => request.model,
+            };
+            publish(
+                tx,
+                RunEvent::CompactionStarted {
+                    model: internal.into(),
+                },
+            );
+            let before = snapshot.cost_micro;
+            let result = compact_session(client, store, snapshot, internal, budget, cancel).await;
+            publish(
+                tx,
+                RunEvent::CompactionCompleted {
+                    succeeded: result.is_ok(),
+                    model: internal.into(),
+                    cost_micro: result
+                        .as_ref()
+                        .map_or(0, |s| s.cost_micro.saturating_sub(before)),
+                },
+            );
+            result
+        }
+    };
+    let pressure = session.last_usage.as_ref().map_or_else(
+        || estimate(&session.messages, window),
+        |u| (u.input_tokens + u.output_tokens) as f64 / window.max(1) as f64,
+    );
+    if !native
+        && (pressure >= 0.8
+            || session.model == request.model && session.context_percent.is_some_and(|p| p >= 0.8))
+    {
+        match compact(session.clone()).await {
+            Ok(next) => session = next,
+            Err(e) if e == "Nothing to compact." => {}
+            Err(e) => return Err(e),
+        }
     }
-
-    if session.title.is_none() && !request.prompt.trim().is_empty() {
-        session.title = request
-            .prompt
+    if let Some(extra) = extra {
+        session
+            .messages
+            .push(AgentMessage::system(format!("{PROMPT_CONTEXT}{extra}")));
+    }
+    let text = request.content.text();
+    if session.title.is_none() {
+        session.title = text
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .map(|line| line.chars().take(80).collect());
     }
     let mut invocation_messages = std::mem::take(&mut session.messages);
-    if !request.prompt.trim().is_empty() {
+    let continuing = text.trim().is_empty() && !request.content.has_images();
+    if !continuing {
         session.pending_turn_base = Some(invocation_messages.len());
-        invocation_messages.push(AgentMessage::user(request.prompt));
+        invocation_messages.push(AgentMessage::user(request.content));
     }
     let permissions: Arc<dyn PermissionAuthorizer> = match request.authorizer {
         Some(value) => value,
@@ -429,7 +720,13 @@ pub async fn run_prompt(
             request.cwd,
             &user_home_dir(),
             RoninConfig {
-                permission_mode: mode,
+                permission_mode: if request.limits.allowed_tools.is_some()
+                    && mode != PermissionMode::Plan
+                {
+                    PermissionMode::Auto
+                } else {
+                    mode
+                },
                 ..config.clone()
             },
             request.dangerous,
@@ -439,106 +736,237 @@ pub async fn run_prompt(
             Err(error) => return Err(error),
         },
     };
-    let base_cost = session.cost_micro;
-    let base_rounds = session.rounds;
+    let initial_rounds = session.rounds;
+    let max_rounds = request.limits.max_rounds.map_or(config.max_rounds, |n| n);
+    let mut retries = 0;
+    let mut sources = Vec::new();
+    session.model = selected.model_id.clone();
     let provider_session_id = session.provider_session_id.clone();
-    let resume_generation_id = session.active_generation_id.take();
-    let turn = TurnRecord::new(std::mem::take(&mut session.activity));
+    let mut resume_generation_id = session.active_generation_id.take();
+    let mut turn = TurnRecord::new(std::mem::take(&mut session.activity));
+    if session.pending_turn_base.is_some() && continuing {
+        turn.changes = session.last_turn_changes.clone();
+        turn.affected_paths = session.last_turn_affected_paths.clone();
+        turn.commands = session.last_turn_commands.clone();
+    }
     let turn_cell = Arc::new(Mutex::new(turn));
-    let session_cell = Arc::new(Mutex::new(session));
-    let checkpoint_cell = session_cell.clone();
-    let checkpoint_turn = turn_cell.clone();
-    let checkpoint_tx = request.event_tx.clone();
-    let checkpoints = Arc::new(CheckpointQueue::default());
-    let shutdown = CancellationToken::new();
-    let writer = tokio::spawn(checkpoints.clone().write(store.clone(), shutdown.clone()));
-    let shutdown_guard = shutdown.drop_guard();
-    let on_checkpoint = Arc::new(move |checkpoint: AgentLoopCheckpoint| {
-        let mut current = lock(&checkpoint_cell);
-        apply_checkpoint(
-            &mut current,
-            &checkpoint,
-            base_cost,
-            base_rounds,
-            &lock(&checkpoint_turn),
-        );
-        // finish() always emits the result's messages and turn data here.
-        // Persist that terminal snapshot once, with the final model and turn flags.
-        if checkpoint.phase != "terminal" {
-            checkpoints.enqueue(current.clone());
-        }
-        publish(
-            &checkpoint_tx,
-            RunEvent::Checkpoint {
-                session_id: current.id.clone(),
-                checkpoint,
+    let mut result = loop {
+        let base_cost = session.cost_micro;
+        let base_rounds = session.rounds;
+        let remaining = max_rounds.saturating_sub(base_rounds - initial_rounds);
+        let session_cell = Arc::new(Mutex::new(session));
+        let checkpoint_cell = session_cell.clone();
+        let checkpoint_turn = turn_cell.clone();
+        let checkpoint_tx = request.event_tx.clone();
+        let checkpoints = Arc::new(CheckpointQueue::default());
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(checkpoints.clone().write(store.clone(), shutdown.clone()));
+        let shutdown_guard = shutdown.drop_guard();
+        let on_checkpoint = Arc::new(move |mut checkpoint: AgentLoopCheckpoint| {
+            if custom {
+                checkpoint.active_generation_id = None;
+            }
+            let mut current = lock(&checkpoint_cell);
+            apply_checkpoint(
+                &mut current,
+                &checkpoint,
+                base_cost,
+                base_rounds,
+                &lock(&checkpoint_turn),
+            );
+            // finish() always emits the result's messages and turn data here.
+            // Persist that terminal snapshot once, with the final model and turn flags.
+            if checkpoint.phase != "terminal" {
+                checkpoints.enqueue(current.clone());
+            }
+            checkpoint.rounds += base_rounds - initial_rounds;
+            checkpoint.cost_micro += base_cost - invocation_start_cost;
+            publish(
+                &checkpoint_tx,
+                RunEvent::Checkpoint {
+                    session_id: current.id.clone(),
+                    checkpoint,
+                },
+            );
+        });
+        let agent_tx = request.event_tx.clone();
+        let event_turn = turn_cell.clone();
+        let round_offset = base_rounds - initial_rounds;
+        let cost_offset = base_cost - invocation_start_cost;
+        let on_event = Arc::new(move |mut event: AgentLoopEvent| {
+            match &mut event {
+                AgentLoopEvent::RoundStart(n) | AgentLoopEvent::GenerationStart(n, _) => {
+                    *n += round_offset
+                }
+                AgentLoopEvent::RoundCost(_, n) => *n += cost_offset,
+                _ => {}
+            }
+            lock(&event_turn).record(&event);
+            publish(&agent_tx, RunEvent::Agent(event));
+        });
+        let missing_usage = Arc::new(AtomicBool::new(false));
+        let mut options = AgentLoopOptions {
+            client: if custom {
+                Arc::new(EndpointTurn {
+                    client: client.clone(),
+                    window,
+                    missing_usage: missing_usage.clone(),
+                })
+            } else {
+                Arc::new(client.clone())
             },
-        );
-    });
-    let agent_tx = request.event_tx.clone();
-    let event_turn = turn_cell.clone();
-    let on_event = Arc::new(move |event: AgentLoopEvent| {
-        lock(&event_turn).record(&event);
-        publish(&agent_tx, RunEvent::Agent(event));
-    });
-    let cancel = match request.cancel {
-        Some(cancel) => cancel,
-        None => CancellationToken::new(),
-    };
-    let loop_result = run_agent_loop(AgentLoopOptions {
-        client: Arc::new(client.clone()),
-        model: selected.model_id.clone(),
-        messages: invocation_messages,
-        tools,
-        max_rounds: config.max_rounds,
-        max_credits_micro: request
-            .max_credits
-            .or(config.max_credits)
-            .map(|value| (value * 1_000_000.0).round() as u64)
-            .map(|cap| cap.saturating_sub(invocation_spent_micro)),
-        temperature: None,
-        max_output_tokens: None,
-        context_window: Some(selected.context_window),
-        context_limit_ratio: 0.9,
-        session_id: Some(provider_session_id),
-        cache_control: true,
-        web_search: request.web_search,
-        authorizer: Some(permissions),
-        cancel,
-        resume_generation_id,
-        on_event: Some(on_event),
-        on_checkpoint: Some(on_checkpoint),
-    })
-    .await;
-    // Drain before error recovery or the final save so an older write cannot win.
-    drop(shutdown_guard);
-    let flush = writer.await;
-    let mut session = match Arc::into_inner(session_cell) {
-        Some(cell) => match cell.into_inner() {
-            Ok(session) => session,
-            Err(poisoned) => poisoned.into_inner(),
-        },
-        None => return Err("Session still in use after the agent loop.".into()),
-    };
-    let result = match loop_result {
-        Ok(result) => result,
-        Err(error) => {
-            // Retry a failed flush once, preserving the original agent error.
-            if !matches!(flush, Ok(Ok(()))) {
-                if let Err(message) = save_session(store, session).await {
+            model: selected.model_id.clone(),
+            messages: invocation_messages,
+            tools: tools.clone(),
+            max_rounds: remaining,
+            budget: budget.clone(),
+            hooks: hooks.clone().map(|h| h as Arc<dyn ToolHooks>),
+            supports_images: selected.supports_images,
+            reasoning_effort: request.reasoning_effort.clone(),
+            temperature: None,
+            max_output_tokens: None,
+            context_window: Some(selected.context_window),
+            context_limit_ratio: 0.9,
+            session_id: Some(provider_session_id.clone()),
+            cache_control: !custom,
+            web_search: !custom && request.web_search,
+            authorizer: Some(permissions.clone()),
+            cancel: cancel.clone(),
+            resume_generation_id: resume_generation_id.take(),
+            on_event: Some(on_event),
+            on_checkpoint: Some(on_checkpoint),
+        };
+        if let Some(ext) = active.filter(|_| delegate) {
+            let resolver = client.clone();
+            let tx = request.event_tx.clone();
+            let record = turn_cell.clone();
+            AgentRunner::install_scoped(
+                &mut options,
+                ext.agents.clone(),
+                // Only apply the child's own restrictions statically. The
+                // parent authorizer still has final say even in Plan mode.
+                if live_policy {
+                    PermissionMode::Auto
+                } else {
+                    mode
+                },
+                system.clone(),
+                Arc::new(move |model| {
+                    let client = resolver.clone();
+                    Box::pin(async move {
+                        match client.resolve_model(&model).await {
+                            Ok(Some(m)) if m.supports_tools => Ok(m),
+                            Err(e) => Err(e.to_string()),
+                            _ => Err(format!("Unavailable agent model {model}")),
+                        }
+                    })
+                }),
+                Arc::new(move |agent, run_id, parent_call_id, event| {
+                    lock(&record).record_scoped(run_id, &event);
+                    publish(
+                        &tx,
+                        RunEvent::Subagent {
+                            agent: agent.into(),
+                            run_id: run_id.into(),
+                            parent_call_id: parent_call_id.into(),
+                            event,
+                        },
+                    );
+                }),
+                live_policy,
+            );
+        }
+        let loop_result = run_agent_loop(options).await;
+        // Drain before error recovery or the final save so an older write cannot win.
+        drop(shutdown_guard);
+        let flush = writer.await;
+        session = match Arc::into_inner(session_cell) {
+            Some(cell) => match cell.into_inner() {
+                Ok(session) => session,
+                Err(poisoned) => poisoned.into_inner(),
+            },
+            None => return Err("Session still in use after the agent loop.".into()),
+        };
+        let mut partial = match loop_result {
+            Ok(result) => result,
+            Err(e) if e.code == "context_length_exceeded" || cancel.is_cancelled() => {
+                AgentLoopResult {
+                    messages: session.messages.clone(),
+                    final_text: String::new(),
+                    rounds: session.rounds - base_rounds,
+                    cost_micro: session.cost_micro - base_cost,
+                    last_usage: session.last_usage.clone(),
+                    context_percent: session.context_percent,
+                    stop_reason: if cancel.is_cancelled() {
+                        AgentStopReason::Aborted
+                    } else {
+                        AgentStopReason::ContextLimit
+                    },
+                    sources: vec![],
+                }
+            }
+            Err(error) => {
+                if !matches!(flush, Ok(Ok(()))) {
+                    let _ = save_session(store.clone(), session).await;
+                }
+                if let Some(h) = &hooks {
+                    h.error(&error.message).await;
+                }
+                return Err(format!("{}: {error}", error.code));
+            }
+        };
+        if missing_usage.load(Ordering::Relaxed) {
+            partial.last_usage = None;
+            session.last_usage = None;
+        }
+        sources.append(&mut partial.sources);
+        if custom
+            && partial.stop_reason == AgentStopReason::Complete
+            && cap_micro.is_some_and(|cap| session.cost_micro - invocation_start_cost > cap)
+        {
+            partial.stop_reason = AgentStopReason::BudgetExhausted;
+        }
+        if partial.stop_reason != AgentStopReason::ContextLimit || native || retries >= 3 {
+            break partial;
+        }
+        if session.rounds - initial_rounds >= max_rounds {
+            partial.stop_reason = AgentStopReason::MaxRounds;
+            break partial;
+        }
+        match compact(session.clone()).await {
+            Ok(next) => session = next,
+            Err(message) => {
+                if cancel.is_cancelled() {
+                    partial.stop_reason = AgentStopReason::Aborted
+                } else {
                     publish(
                         &request.event_tx,
                         RunEvent::Warning(RunWarning {
-                            code: "checkpoint_failed".into(),
+                            code: "compaction_failed".into(),
                             message,
                         }),
                     );
                 }
+                break partial;
             }
-            return Err(error.to_string());
         }
+        retries += 1;
+        invocation_messages = std::mem::take(&mut session.messages);
     };
-    session.model = selected.model_id;
+    result.sources = sources;
+    result.rounds = session.rounds - initial_rounds;
+    result.cost_micro = session.cost_micro - invocation_start_cost;
+    if result.last_usage.is_none() {
+        result.context_percent = Some(estimate(&session.messages, window));
+        session.context_percent = result.context_percent;
+    }
+    session.stop_reason = Some(result.stop_reason.clone());
+    session.state = SessionState::Completed;
+    if let Some(h) = hooks {
+        let reason = serde_json::json!(result.stop_reason);
+        let stop = h.stop(reason.as_str().map_or("stopped", |s| s));
+        tokio::select! { _ = stop => {}, _ = cancel.cancelled() => {} }
+    }
     if session.model_history.last() != Some(&session.model) {
         session.model_history.push(session.model.clone());
     }
@@ -547,13 +975,14 @@ pub async fn run_prompt(
         changes: file_changes,
         affected_paths,
         commands,
+        denied_tools,
         ..
     } = std::mem::take(&mut *lock(&turn_cell));
     session = match save_session(store, session).await {
         Ok(session) => session,
         Err(error) => return Err(error),
     };
-    if !external_harness {
+    if !native && !session.model.starts_with("custom/") {
         let sync_result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             client.upsert_agent_session(&session.metadata_for(request.cwd, request.source)),
@@ -574,7 +1003,15 @@ pub async fn run_prompt(
         }
     }
     let invocation_cost_micro = session.cost_micro.saturating_sub(invocation_start_cost);
-    let code = i32::from(result.stop_reason != AgentStopReason::Complete);
+    let code = match result.stop_reason {
+        AgentStopReason::Complete if !denied_tools.is_empty() => 7,
+        AgentStopReason::Complete => 0,
+        AgentStopReason::MaxRounds => 3,
+        AgentStopReason::BudgetExhausted => 4,
+        AgentStopReason::ContextLimit => 5,
+        AgentStopReason::Aborted => 130,
+        AgentStopReason::Stopped => 1,
+    };
     Ok(RunOutcome {
         code,
         session,
@@ -584,109 +1021,24 @@ pub async fn run_prompt(
         file_changes,
         affected_paths,
         commands,
+        denied_tools,
     })
 }
 
-/// Keeps project instructions while discarding summaries of earlier turns.
+/// Marks hook output that belongs to one prompt, so compaction can fold it into the summary.
+const PROMPT_CONTEXT: &str = "[RONIN_PROMPT_CONTEXT]\n";
+
+/// Keeps project instructions while discarding summaries and hook context of earlier turns.
 pub(crate) fn is_project_instruction(message: &AgentMessage) -> bool {
-    matches!(message, AgentMessage::System { content } if !content.starts_with("[RONIN_COMPACTED_CONTEXT]"))
+    matches!(message, AgentMessage::System { content }
+        if !content.starts_with("[RONIN_COMPACTED_CONTEXT]") && !content.starts_with(PROMPT_CONTEXT))
 }
 
-pub async fn compact_session(
-    client: &RoninApiClient,
-    store: &SessionStore,
-    mut session: LocalSession,
-    model: &str,
-    max_credits: Option<f64>,
-) -> Result<LocalSession, String> {
-    if max_credits.is_some_and(|cap| cap <= 0.0) {
-        return Err("The session credit budget is exhausted; compaction cannot run.".into());
-    }
-    let mut messages = vec![AgentMessage::system("Summarize the coding-agent session for loss-minimized continuation. Preserve user intent, decisions, constraints, files inspected or changed, commands and test outcomes, unresolved work, and exact identifiers. Do not add commentary or Markdown fences.")];
-    messages.extend(session.messages.clone());
-    messages.push(AgentMessage::user(
-        "Return only the durable continuation summary now.",
-    ));
-    let cancel = CancellationToken::new();
-    let stream = match client
-        .create_completion(
-            AgentCompletionRequest {
-                model: model.into(),
-                messages,
-                tools: vec![],
-                web_search: None,
-                session_id: Some(scoped_session_id(&session.provider_session_id, "compact")),
-                cache_control: Some(CacheControl::default()),
-                max_output_tokens: Some(4096),
-                max_cost_micro: max_credits
-                    .map(|value| (value * 1_000_000.0).max(0.0).round() as u64),
-                temperature: None,
-            },
-            &cancel,
-        )
-        .await
-    {
-        Ok(stream) => stream,
-        Err(error) => return Err(error.to_string()),
-    };
-    let mut events = stream.events;
-    let mut summary = String::new();
-    let mut cost = 0;
-    let mut complete = false;
-    while let Some(event) = events.next().await {
-        let event = match event {
-            Ok(event) => event,
-            Err(error) => return Err(error.to_string()),
-        };
-        match event {
-            GenerationStreamEvent::Delta { text } => summary.push_str(&text),
-            GenerationStreamEvent::Done {
-                cost_micro,
-                finish_reason,
-                ..
-            } => {
-                cost = match cost_micro {
-                    Some(cost) => cost,
-                    None => 0,
-                };
-                complete = finish_reason == FinishReason::Complete;
-            }
-            GenerationStreamEvent::Error { message, .. } => return Err(message),
-            _ => {}
-        }
-    }
-    if !complete || summary.trim().is_empty() {
-        return Err("Internal generation did not complete.".into());
-    }
-    let last_user = session
-        .messages
-        .iter()
-        .rposition(|message| matches!(message, AgentMessage::User { .. }));
-    let mut compacted = session
-        .messages
-        .iter()
-        .filter(|message| is_project_instruction(message))
-        .cloned()
-        .collect::<Vec<_>>();
-    compacted.push(AgentMessage::system(format!(
-        "[RONIN_COMPACTED_CONTEXT]\n{}",
-        summary.trim()
-    )));
-    if let Some(index) = last_user {
-        compacted.extend_from_slice(&session.messages[index..]);
-    }
-    session.messages = compacted;
-    session.cost_micro += cost;
-    session.compaction_count += 1;
-    session.context_percent = None;
-    session.last_usage = None;
-    session.active_generation_id = None;
-    store.save(&session).map_err(|error| error.to_string())
-}
+pub use crate::compaction::compact_session;
 
 /// Derives a provider session id for an internal scope (e.g. compaction),
 /// kept within 256 bytes and cut on a UTF-8 character boundary.
-fn scoped_session_id(base: &str, scope: &str) -> String {
+pub(crate) fn scoped_session_id(base: &str, scope: &str) -> String {
     let suffix = format!(":{scope}");
     let mut end = base.len().min(256usize.saturating_sub(suffix.len()));
     while !base.is_char_boundary(end) {
@@ -698,6 +1050,17 @@ fn scoped_session_id(base: &str, scope: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_read_tools_are_removed_by_exact_name() {
+        let mut tools = vec![
+            create_update_plan_tool(),
+            create_ask_user_tool(Arc::new(UnavailableQuestioner)),
+        ];
+        remove_denied_tools(&mut tools, &["update_plan".into(), "ask".into()]);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "ask_user");
+    }
 
     fn bash_start(call_id: &str, command: &str) -> AgentLoopEvent {
         AgentLoopEvent::ToolStart(
@@ -720,6 +1083,7 @@ mod tests {
             call_id.into(),
             5,
             metadata,
+            vec![],
         )
     }
 
@@ -763,6 +1127,7 @@ mod tests {
                 "1".into(),
                 0,
                 ToolResultMetadata::default(),
+                vec![],
             ));
         }
         assert!(turn.commands.is_empty());

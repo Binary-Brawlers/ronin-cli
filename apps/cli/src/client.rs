@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::PermissionMode,
+    endpoints::EndpointRegistry,
     harness::{HarnessContext, HarnessRegistry},
 };
 
@@ -115,6 +116,7 @@ pub struct RoninApiClient {
     headers: Arc<dyn HeaderProvider>,
     harnesses: Option<Arc<HarnessRegistry>>,
     harness_context: Option<HarnessContext>,
+    endpoints: Option<Arc<EndpointRegistry>>,
     hosted_enabled: bool,
     models_cache: ModelCache,
 }
@@ -152,12 +154,29 @@ impl RoninApiClient {
             headers,
             harnesses: None,
             harness_context: None,
+            endpoints: None,
             hosted_enabled: true,
             models_cache: ModelCache::default(),
         }
     }
+    // A slow native probe must not prevent ACP from offering other sources.
+    // Keep the partial catalog out of the full catalog cache.
+    pub(crate) fn without_harnesses(&self) -> Self {
+        Self {
+            harnesses: None,
+            models_cache: ModelCache::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn with_harnesses(mut self, harnesses: Arc<HarnessRegistry>) -> Self {
         self.harnesses = Some(harnesses);
+        self.models_cache = ModelCache::default();
+        self
+    }
+    /// Routes custom model IDs to a user-scoped registry with independent authentication.
+    pub fn with_endpoints(mut self, endpoints: Arc<EndpointRegistry>) -> Self {
+        self.endpoints = Some(endpoints);
         self.models_cache = ModelCache::default();
         self
     }
@@ -234,7 +253,7 @@ impl RoninApiClient {
             Err(_) => false,
         }
     }
-    /// Lists hosted and local-harness models, served from a short-lived cache
+    /// Lists hosted, endpoint and local-harness models, served from a short-lived cache
     /// so every turn does not re-probe local binaries and the API.
     pub async fn models(&self) -> Result<Vec<ModelSummary>, ApiError> {
         if let Some((fetched_at, models)) = self.models_cache.read().await.as_ref() {
@@ -266,6 +285,12 @@ impl RoninApiClient {
     /// hosted catalog cannot be fetched, or a hosted model is requested while
     /// hosted access is disabled.
     pub async fn resolve_model(&self, model_id: &str) -> Result<Option<ModelSummary>, ApiError> {
+        if model_id.starts_with("custom/") {
+            return match &self.endpoints {
+                Some(registry) => Ok(registry.resolve(model_id).await),
+                None => Ok(None),
+            };
+        }
         if let Some((fetched_at, models)) = self.models_cache.read().await.as_ref() {
             if fetched_at.elapsed() < MODEL_CACHE_TTL {
                 return Ok(models
@@ -295,14 +320,23 @@ impl RoninApiClient {
 
     async fn fetch_models(&self) -> Result<Vec<ModelSummary>, ApiError> {
         let external = async {
-            match &self.harnesses {
+            let mut models = match &self.harnesses {
                 Some(harnesses) => harnesses.models().await,
                 None => vec![],
+            };
+            if let Some(endpoints) = &self.endpoints {
+                models.extend(endpoints.models().await);
             }
+            models
         };
         if !self.hosted_enabled {
             let external = external.await;
-            if external.is_empty() {
+            if external.is_empty()
+                && self
+                    .endpoints
+                    .as_ref()
+                    .is_none_or(|registry| registry.is_empty())
+            {
                 return Err(credentials_missing());
             }
             return Ok(external);
@@ -311,6 +345,7 @@ impl RoninApiClient {
         let (hosted, external) = tokio::join!(hosted, external);
         match hosted {
             Ok(mut models) => {
+                models.retain(|model| !model.model_id.starts_with("custom/"));
                 models.extend(external);
                 Ok(models)
             }
@@ -463,6 +498,39 @@ impl RoninApiClient {
     }
 }
 
+/// Validates hosted limits and removes provider-only reasoning before transmission.
+fn hosted_request(
+    mut request: AgentCompletionRequest,
+) -> Result<AgentCompletionRequest, AgentLoopError> {
+    if request.messages.iter().any(AgentMessage::has_images) {
+        return Err(AgentLoopError::new(
+            "images_unsupported",
+            format!(
+                "The Ronin API does not accept images for model {}.",
+                request.model
+            ),
+            false,
+        ));
+    }
+    if request.tools.len() > 64 {
+        return Err(AgentLoopError::new(
+            "too_many_tools",
+            format!(
+                "The Ronin API accepts at most 64 tools, but {} were supplied.",
+                request.tools.len()
+            ),
+            false,
+        ));
+    }
+    request.reasoning_effort = None;
+    for message in &mut request.messages {
+        if let AgentMessage::Assistant { reasoning, .. } = message {
+            *reasoning = None;
+        }
+    }
+    Ok(request)
+}
+
 #[async_trait]
 impl CompletionClient for RoninApiClient {
     async fn create_completion(
@@ -470,6 +538,16 @@ impl CompletionClient for RoninApiClient {
         request: AgentCompletionRequest,
         cancel: &CancellationToken,
     ) -> Result<CompletionStream, AgentLoopError> {
+        if request.model.starts_with("custom/") {
+            return match &self.endpoints {
+                Some(registry) => registry.create(request, cancel).await,
+                None => Err(AgentLoopError::new(
+                    "endpoint_missing",
+                    "No endpoints configured",
+                    false,
+                )),
+            };
+        }
         if HarnessRegistry::handles_model(&request.model) {
             return match &self.harnesses {
                 Some(harnesses) => {
@@ -488,6 +566,10 @@ impl CompletionClient for RoninApiClient {
                 )),
             };
         }
+        let request = match hosted_request(request) {
+            Ok(request) => request,
+            Err(error) => return Err(error),
+        };
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Created {
@@ -507,9 +589,22 @@ impl CompletionClient for RoninApiClient {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<CompletionStream, AgentLoopError> {
+        if id.starts_with("custom/") {
+            return Err(AgentLoopError::new(
+                "resume_unsupported",
+                "Custom endpoint generations cannot be resumed.",
+                false,
+            ));
+        }
         self.stream(id.into(), cancel).await
     }
     async fn stop_generation(&self, id: &str) -> Result<(), AgentLoopError> {
+        if id.starts_with("custom/") {
+            if let Some(registry) = &self.endpoints {
+                registry.stop(id).await;
+            }
+            return Ok(());
+        }
         if let Some(harnesses) = &self.harnesses {
             if harnesses.cancel_generation(id) {
                 return Ok(());
@@ -590,16 +685,16 @@ impl HeaderProvider for StaticHeaders {
 
 /// One server-sent event: its `id:` (if any) and joined `data:` lines (if any).
 #[derive(Debug, Default, PartialEq, Eq)]
-struct SseFrame {
+pub(crate) struct SseFrame {
     id: Option<String>,
-    data: Option<String>,
+    pub(crate) data: Option<String>,
 }
 
 /// Incremental SSE decoder over raw bytes. Frames are split on the first blank
 /// line (`\n\n` or `\r\n\r\n`) and only complete frames are decoded as UTF-8,
 /// so multi-byte characters split across network chunks stay intact.
 #[derive(Debug, Default)]
-struct SseDecoder {
+pub(crate) struct SseDecoder {
     buffer: Vec<u8>,
     /// Offset in `buffer` where the separator search resumes; earlier bytes
     /// are known not to start a separator.
@@ -611,7 +706,7 @@ struct SseDecoder {
 const SEPARATOR_OVERLAP: usize = 3;
 
 impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
         self.buffer.extend_from_slice(bytes);
         let mut frames = Vec::new();
         let mut start = 0;
@@ -688,6 +783,88 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn text_request() -> AgentCompletionRequest {
+        AgentCompletionRequest {
+            model: "test".into(),
+            messages: vec![
+                AgentMessage::user("hi"),
+                AgentMessage::Assistant {
+                    content: "hello".into(),
+                    tool_calls: None,
+                    reasoning: None,
+                },
+            ],
+            tools: vec![],
+            web_search: None,
+            session_id: None,
+            cache_control: None,
+            max_output_tokens: None,
+            max_cost_micro: None,
+            temperature: None,
+            reasoning_effort: None,
+        }
+    }
+
+    #[test]
+    fn hosted_text_json_is_unchanged_and_reasoning_is_local() {
+        let raw = r#"{"model":"test","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}"#;
+        let mut request = text_request();
+        assert!(matches!(serde_json::to_string(&request),Ok(json) if json==raw));
+        request.reasoning_effort = Some("high".into());
+        if let AgentMessage::Assistant { reasoning, .. } = &mut request.messages[1] {
+            *reasoning = Some(AssistantReasoning {
+                model: "custom/test/m".into(),
+                fields: serde_json::Map::new(),
+            });
+        }
+        let Ok(hosted) = hosted_request(request) else {
+            panic!("rejected text")
+        };
+        assert!(matches!(serde_json::to_string(&hosted),Ok(json) if json==raw));
+    }
+
+    #[tokio::test]
+    async fn hosted_and_native_clients_reject_images_in_earlier_tool_output() {
+        let mut request = text_request();
+        request.messages.insert(
+            0,
+            AgentMessage::Tool {
+                tool_call_id: "a".into(),
+                content: MessageContent::Parts(vec![ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: "YQ==".into(),
+                }]),
+            },
+        );
+        assert!(
+            matches!(hosted_request(request.clone()),Err(error) if error.code=="images_unsupported" && error.message.contains("test") && error.message.contains("Ronin API"))
+        );
+        let Ok(home) = tempfile::tempdir() else {
+            panic!("tempdir")
+        };
+        let registry = HarnessRegistry::new(
+            home.path(),
+            home.path(),
+            crate::config::PermissionMode::Default,
+        );
+        request.model = "codex/test".into();
+        let response = registry
+            .create_completion(request, &CancellationToken::new())
+            .await;
+        assert!(
+            matches!(response,Err(error) if error.code=="images_unsupported" && error.message.contains("codex/test"))
+        );
+    }
+
+    #[test]
+    fn hosted_tool_limit_is_inclusive() {
+        let mut request = text_request();
+        request.tools = vec![create_update_plan_tool().definition(); 64];
+        assert!(hosted_request(request.clone()).is_ok());
+        request.tools.push(create_update_plan_tool().definition());
+        assert!(matches!(hosted_request(request),Err(error) if error.code=="too_many_tools"));
+    }
 
     fn decode_all(decoder: &mut SseDecoder, chunks: &[&[u8]]) -> Vec<SseFrame> {
         chunks
@@ -832,6 +1009,79 @@ mod tests {
             "contextWindow": 1000
         }])
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn image_preflight_leaves_new_and_existing_sessions_untouched() {
+        use crate::{
+            config::RoninConfig,
+            run::{run_prompt, RunRequest},
+            storage::SessionStore,
+        };
+        let Ok(home) = tempfile::tempdir() else {
+            panic!("tempdir")
+        };
+        let store = Arc::new(SessionStore::new(home.path()));
+        let (base, requests, _) = serve_json(hosted_catalog());
+        let client = test_client(base);
+        let image = MessageContent::Parts(vec![ContentPart::Image {
+            mime_type: "image/png".into(),
+            data: "YQ==".into(),
+        }]);
+        for existing in [false, true] {
+            let session = if existing {
+                let Ok(session) = store.create(
+                    home.path(),
+                    "previous",
+                    vec![AgentMessage::user(image.clone())],
+                ) else {
+                    panic!("session")
+                };
+                Some(session)
+            } else {
+                None
+            };
+            let result = run_prompt(
+                client.clone(),
+                &RoninConfig::default(),
+                store.clone(),
+                RunRequest {
+                    limits: Default::default(),
+                    extensions: None,
+                    content: if existing {
+                        "continue".into()
+                    } else {
+                        image.clone()
+                    },
+                    reasoning_effort: None,
+                    model: "openai/test",
+                    max_credits: None,
+                    dangerous: false,
+                    cwd: home.path(),
+                    session: session.clone(),
+                    cancel: None,
+                    event_tx: None,
+                    authorizer: None,
+                    web_search: false,
+                    questioner: None,
+                    source: "cli",
+                },
+            )
+            .await;
+            assert!(
+                matches!(result,Err(message) if message.contains("openai/test") && message.contains("images"))
+            );
+            if let Some(session) = session {
+                let Ok(saved) = store.load(&session.id) else {
+                    panic!("load")
+                };
+                assert_eq!(saved.updated_at, session.updated_at);
+                assert_eq!(saved.messages, session.messages);
+            } else {
+                assert!(store.list(None).is_empty());
+            }
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

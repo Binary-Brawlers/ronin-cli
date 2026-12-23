@@ -1,8 +1,10 @@
+use crate::endpoints::EndpointRegistry;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use thiserror::Error;
 use toml_edit::{value, DocumentMut};
@@ -276,6 +278,12 @@ mod tests {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoninConfig {
+    /// User-only endpoint clients, excluded from serialized settings.
+    #[serde(skip)]
+    pub endpoints: Arc<EndpointRegistry>,
+    /// Non-fatal issues encountered while loading configuration layers.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
     pub api_url: String,
     pub default_model: Option<String>,
     pub internal_model: Option<String>,
@@ -303,6 +311,8 @@ pub enum ThemeMode {
 impl Default for RoninConfig {
     fn default() -> Self {
         Self {
+            endpoints: Arc::default(),
+            warnings: vec![],
             api_url: "https://chat-api.ronin.africa".into(),
             default_model: None,
             internal_model: None,
@@ -331,6 +341,12 @@ pub fn load_config(cwd: &Path, home: &Path) -> Result<RoninConfig, ConfigError> 
     load_config_with_overrides(cwd, home, None)
 }
 
+/// Whether automatic approval was explicitly enabled outside the project.
+pub(crate) fn user_enabled_auto(home: &Path) -> bool {
+    env::var("RONIN_PERMISSION_MODE").is_ok_and(|v| v == "auto")
+        || matches!(read_layer(&home.join(".ronin/config.toml")), Ok(Some(layer)) if layer.permission_mode == Some(PermissionMode::Auto))
+}
+
 /// Loads config layered as: defaults, `~/.ronin/config.toml`, `./ronin.toml`,
 /// `RONIN_*` environment variables, then `api_url_override` (e.g. `--api-url`),
 /// which wins over everything without mutating the process environment.
@@ -346,6 +362,7 @@ pub fn load_config_with_overrides(
 /// are ignored so older Ronin versions keep reading newer config files.
 #[derive(Debug, Default, Deserialize)]
 struct PartialConfig {
+    endpoints: Option<toml::Value>,
     api_url: Option<String>,
     default_model: Option<String>,
     internal_model: Option<String>,
@@ -402,22 +419,47 @@ impl PartialConfig {
     }
 }
 
-fn load_config_from(
+pub(crate) fn load_config_from(
     cwd: &Path,
     home: &Path,
     api_url_override: Option<&str>,
     read_env: impl Fn(&str) -> Option<String>,
 ) -> Result<RoninConfig, ConfigError> {
     let mut config = RoninConfig::default();
-    for path in [home.join(".ronin/config.toml"), cwd.join("ronin.toml")] {
+    let mut definitions = None;
+    let user_path = home.join(".ronin/config.toml");
+    for path in [user_path.clone(), cwd.join("ronin.toml")] {
         match read_layer(&path) {
-            Ok(Some(layer)) => layer.apply_to(&mut config),
+            Ok(Some(mut layer)) => {
+                if let Some(value) = layer.endpoints.take() {
+                    if path == user_path {
+                        definitions = Some(value);
+                    } else {
+                        config.warnings.push(format!("Ignoring [endpoints] in {}. Only user configuration can define endpoints.", path.display()));
+                    }
+                }
+                layer.apply_to(&mut config);
+            }
             Ok(None) => {}
             Err(error) => return Err(error),
         }
     }
     // Empty environment variables are treated as unset.
     let read_env = |key: &str| read_env(key).filter(|value| !value.is_empty());
+    match EndpointRegistry::load(home, definitions, read_env) {
+        Ok((registry, default_model)) => {
+            config.endpoints = Arc::new(registry);
+            if default_model.is_some() {
+                config.default_model = default_model;
+            }
+        }
+        Err(error) => {
+            return Err(ConfigError::Invalid(format!(
+                "{} or endpoint environment: {error}",
+                user_path.display()
+            )))
+        }
+    }
     if let Some(url) = read_env("RONIN_API_URL") {
         config.api_url = url;
     }
@@ -521,9 +563,24 @@ fn read_layer(path: &Path) -> Result<Option<PartialConfig>, ConfigError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(ConfigError::Toml(path.into(), error.to_string())),
     };
-    match toml::from_str::<PartialConfig>(&raw) {
+    match parse_layer(path, &raw) {
         Ok(layer) => Ok(Some(layer)),
-        Err(error) => Err(ConfigError::Toml(path.into(), error.to_string())),
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_layer(path: &Path, raw: &str) -> Result<PartialConfig, ConfigError> {
+    // Never include a parser diagnostic containing the raw line of a secret.
+    let document = match toml::from_str::<toml::Value>(raw) {
+        Ok(value) => value,
+        Err(error) => return Err(ConfigError::Toml(path.into(), error.message().into())),
+    };
+    if crate::endpoints::contains_secret(&document) {
+        return Err(ConfigError::Toml(path.into(), "Literal API keys and credential headers are forbidden. Use api_key_env or ronin endpoints login.".into()));
+    }
+    match document.try_into::<PartialConfig>() {
+        Ok(layer) => Ok(layer),
+        Err(error) => Err(ConfigError::Toml(path.into(), error.message().into())),
     }
 }
 
@@ -549,6 +606,9 @@ pub fn update_global_defaults(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(file_error(&error)),
     };
+    if let Err(error) = parse_layer(&path, &raw) {
+        return Err(error);
+    }
     // DocumentMut keeps the user's comments, formatting, and unknown keys.
     let mut document = match raw.parse::<DocumentMut>() {
         Ok(document) => document,

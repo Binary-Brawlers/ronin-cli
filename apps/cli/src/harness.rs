@@ -301,6 +301,16 @@ impl HarnessRegistry {
         cancel: &CancellationToken,
         context: Option<&HarnessContext>,
     ) -> Result<CompletionStream, AgentLoopError> {
+        if request.messages.iter().any(AgentMessage::has_images) {
+            return Err(AgentLoopError::new(
+                "images_unsupported",
+                format!(
+                    "Native harness model {} cannot accept images. Pick a model with image support.",
+                    request.model
+                ),
+                false,
+            ));
+        }
         let (kind, model) = match split_model(&request.model) {
             Some(value) => value,
             None => {
@@ -388,7 +398,7 @@ fn harness_prompt(messages: &[AgentMessage], has_native_session: bool) -> Option
         None => return None,
     };
     let prompt = match &messages[last_user] {
-        AgentMessage::User { content } => content.clone(),
+        AgentMessage::User { content } => content.text().into_owned(),
         _ => return None,
     };
     if has_native_session {
@@ -401,8 +411,11 @@ fn harness_prompt(messages: &[AgentMessage], has_native_session: bool) -> Option
             AgentMessage::System { content } if !content.trim().is_empty() => {
                 instructions.push(content.trim().to_string())
             }
-            AgentMessage::User { content } if !content.trim().is_empty() => {
-                history.push(format!("User: {}", content.trim()))
+            AgentMessage::User { content } => {
+                let text = content.text();
+                if !text.trim().is_empty() {
+                    history.push(format!("User: {}", text.trim()));
+                }
             }
             AgentMessage::Assistant { content, .. } if !content.trim().is_empty() => {
                 history.push(format!("Assistant: {}", content.trim()))
@@ -505,12 +518,26 @@ async fn probe_status_with_timeout(kind: HarnessKind) -> HarnessStatus {
 /// A short-lived probe command that dies with the future that awaits it.
 fn probe_command(kind: HarnessKind) -> Command {
     let mut command = Command::new(kind.binary());
+    isolate_process_group(&mut command);
     command.stdin(Stdio::null()).kill_on_drop(true);
     command
 }
 
+async fn probe_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    let child = match command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return Err(error),
+    };
+    let _group = crate::hooks::ProcessGroup(child.id());
+    child.wait_with_output().await
+}
+
 async fn probe_status(kind: HarnessKind) -> HarnessStatus {
-    let version = probe_command(kind).arg("--version").output().await;
+    let version = probe_output(probe_command(kind).arg("--version")).await;
     let Ok(version) = version else {
         return HarnessStatus {
             kind,
@@ -528,14 +555,11 @@ async fn probe_status(kind: HarnessKind) -> HarnessStatus {
         };
     }
     let auth = match kind {
-        HarnessKind::Codex => probe_command(kind).args(["login", "status"]).output().await,
+        HarnessKind::Codex => probe_output(probe_command(kind).args(["login", "status"])).await,
         HarnessKind::Claude => {
-            probe_command(kind)
-                .args(["auth", "status", "--json"])
-                .output()
-                .await
+            probe_output(probe_command(kind).args(["auth", "status", "--json"])).await
         }
-        HarnessKind::OpenCode => probe_command(kind).args(["auth", "list"]).output().await,
+        HarnessKind::OpenCode => probe_output(probe_command(kind).args(["auth", "list"])).await,
     };
     let (authenticated, auth_detail) = match auth {
         Ok(output) if output.status.success() => {
@@ -587,6 +611,9 @@ fn claude_models() -> Vec<ModelSummary> {
         display_name: display_name.into(),
         category: "Claude Code subscription".into(),
         supports_tools: true,
+        supports_images: false,
+        max_output_tokens: None,
+        reasoning_efforts: vec![],
         context_window: 200_000,
         credit_price_micro: None,
     })
@@ -596,7 +623,7 @@ fn claude_models() -> Vec<ModelSummary> {
 async fn opencode_models() -> Vec<ModelSummary> {
     let output = tokio::time::timeout(
         MODEL_LIST_TIMEOUT,
-        probe_command(HarnessKind::OpenCode).arg("models").output(),
+        probe_output(probe_command(HarnessKind::OpenCode).arg("models")),
     )
     .await;
     let Ok(Ok(output)) = output else {
@@ -614,6 +641,9 @@ async fn opencode_models() -> Vec<ModelSummary> {
             display_name: slug.into(),
             category: "OpenCode harness".into(),
             supports_tools: true,
+            supports_images: false,
+            max_output_tokens: None,
+            reasoning_efforts: vec![],
             context_window: 200_000,
             credit_price_micro: None,
         })
@@ -621,7 +651,7 @@ async fn opencode_models() -> Vec<ModelSummary> {
 }
 
 async fn codex_models() -> Vec<ModelSummary> {
-    let mut child = match Command::new("codex")
+    let mut child = match probe_command(HarnessKind::Codex)
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -631,6 +661,7 @@ async fn codex_models() -> Vec<ModelSummary> {
         Ok(child) => child,
         Err(_) => return vec![],
     };
+    let _group = crate::hooks::ProcessGroup(child.id());
     let Some(mut stdin) = child.stdin.take() else {
         return vec![];
     };
@@ -693,6 +724,9 @@ async fn codex_models() -> Vec<ModelSummary> {
                 display_name: display,
                 category: "Codex subscription".into(),
                 supports_tools: true,
+                supports_images: false,
+                max_output_tokens: None,
+                reasoning_efforts: vec![],
                 context_window: 256_000,
                 credit_price_micro: None,
             })
@@ -887,6 +921,7 @@ async fn run_harness(
             ))
         }
     };
+    let _group = crate::hooks::ProcessGroup(child.id());
     let pipes_missing = || {
         AgentLoopError::new(
             "harness_spawn_failed",
@@ -1319,6 +1354,7 @@ mod tests {
         AgentMessage::Assistant {
             content: content.into(),
             tool_calls: None,
+            reasoning: None,
         }
     }
 
