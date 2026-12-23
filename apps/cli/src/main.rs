@@ -14,9 +14,13 @@ use clap::{Parser, Subcommand};
 use ronin_runtime::{
     auth::{begin_device_login, CredentialManager},
     client::RoninApiClient,
+    config::PermissionMode,
     config::{load_config_with_overrides, RoninConfig, ThemeMode},
+    extensions::Extensions,
     harness::{HarnessKind, HarnessRegistry, HarnessStatus},
+    headless,
     permissions::{resolve_permission_mode, PermissionController},
+    run::RunLimits,
     run::{run_prompt, RunEvent, RunOutcome, RunRequest},
     storage::{
         load_credentials_for, save_credentials_for, user_home_dir, Credentials, LocalSession,
@@ -47,6 +51,7 @@ fn parse_max_credits(input: &str) -> Result<f64, String> {
 #[command(
     name = "ronin",
     version,
+    after_help = "Headless exit codes\n0 complete, 1 error, 2 usage error, 3 max rounds, 4 budget exhausted, 5 context limit, 6 authentication or model unavailable, 7 completed with denied tools, 130 cancelled.",
     about = "Ronin coding agent — hosted models and official local provider harnesses"
 )]
 struct Cli {
@@ -54,6 +59,20 @@ struct Cli {
     prompt: Option<String>,
     #[arg(short, long)]
     model: Option<String>,
+    /// Maximum generation rounds.
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..),requires="prompt")]
+    max_rounds: Option<u32>,
+    /// Limit and pre-approve comma-separated tool names or prefixes ending in *.
+    #[arg(long, requires = "prompt")]
+    allowed_tools: Option<String>,
+    #[arg(long,value_parser=["manual","accept-edits","plan","auto"],conflicts_with="dangerously_skip_permissions")]
+    permission_mode: Option<String>,
+    #[arg(long, requires = "prompt")]
+    effort: Option<String>,
+    /// Attach a PNG, JPEG, GIF or WebP file up to 10 MB. Repeat to attach more.
+    #[arg(long, requires = "prompt")]
+    image: Vec<std::path::PathBuf>,
+    /// Invocation budget in credits. Custom endpoints use USD as reported or priced.
     #[arg(long, value_parser = parse_max_credits, allow_negative_numbers = true)]
     max_credits: Option<f64>,
     #[arg(long)]
@@ -62,7 +81,7 @@ struct Cli {
     dangerously_skip_permissions: bool,
     #[arg(long)]
     no_web_search: bool,
-    #[arg(long,default_value="text",value_parser=["text","json"])]
+    #[arg(long,default_value="text",value_parser=["text","json","stream-json"])]
     output_format: String,
     #[arg(long = "continue")]
     continue_session: bool,
@@ -74,6 +93,31 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Doctor,
+    Acp {
+        #[arg(long)]
+        login: bool,
+    },
+    Mcp {
+        #[command(subcommand)]
+        command: ronin_runtime::mcp_commands::McpCommands,
+    },
+    Hooks {
+        #[command(subcommand)]
+        command: ronin_runtime::hooks::HookCommands,
+    },
+    Skills {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
+    Agents {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
+    /// Manage OpenAI-compatible endpoints
+    Endpoints {
+        #[command(subcommand)]
+        command: EndpointCommands,
+    },
     /// Update Ronin to the latest published version
     Update,
     Models {
@@ -102,6 +146,24 @@ enum Commands {
         dev_user: Option<String>,
     },
     Logout,
+}
+
+#[derive(Subcommand)]
+enum CatalogCommand {
+    List,
+}
+
+#[derive(Subcommand)]
+enum EndpointCommands {
+    List,
+    /// Read a key from the terminal or piped stdin and save it in the OS credential store
+    Login {
+        name: String,
+    },
+    /// Remove a stored key for this endpoint URL
+    Logout {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -166,9 +228,89 @@ enum PermissionCommands {
 
 const SETUP_HINT: &str = "run `ronin login`, or `ronin providers setup codex|claude|opencode`";
 
+/// Matches the usual main-thread stack on macOS and Linux.
+const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() {
+    // Windows gives the main thread only 1 MB, which a prompt run can overflow.
+    let cli_thread = std::thread::Builder::new()
+        .name("ronin".into())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(run_cli);
+    match cli_thread {
+        Ok(handle) => {
+            if handle.join().is_err() {
+                // The panic was already reported; keep Rust's usual panic exit code.
+                std::process::exit(101);
+            }
+        }
+        Err(error) => {
+            eprintln!("could not start Ronin: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
+async fn run_cli() {
+    let cancel = CancellationToken::new();
+    let mut stream = headless::Stream::default();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let args: Vec<_> = env::args_os().collect();
+            if error.exit_code() != 0
+                && (args
+                    .windows(2)
+                    .any(|a| a[0] == "--output-format" && a[1] == "stream-json")
+                    || args.iter().any(|a| a == "--output-format=stream-json"))
+            {
+                stream.failure(&error.to_string(), 2, &cancel);
+            }
+            error.exit()
+        }
+    };
+    let streaming = cli.output_format == "stream-json";
+    let printing = cli.prompt.is_some();
+    if printing {
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                tokio::select! {
+                    _ = term.recv() => {
+                        token.cancel();
+                        return;
+                    }
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            } else if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            #[cfg(not(unix))]
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            eprintln!("\nInterrupting… press Ctrl+C again to force quit.");
+            token.cancel();
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        });
+    }
+    if let Err(e) = run(cli, &mut stream, &cancel).await {
+        let code = if cancel.is_cancelled() {
+            130
+        } else if printing || streaming {
+            headless::error_code(&e)
+        } else {
+            1
+        };
+        if streaming {
+            stream.failure(&e, code, &cancel);
+        }
         eprintln!("{e}");
         if e.contains("insufficient_credits") {
             eprintln!("Top up at the Ronin web app.");
@@ -176,7 +318,7 @@ async fn main() {
         if e.contains("cli_upgrade_required") {
             eprintln!("Upgrade the Ronin CLI before running another agent task.");
         }
-        std::process::exit(1)
+        std::process::exit(code)
     }
 }
 
@@ -274,11 +416,77 @@ fn provider_state(status: &HarnessStatus) -> (Check, &'static str) {
     }
 }
 
-async fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+/// Suppress terminal echo, including on cancellation and input errors.
+fn read_endpoint_key() -> Result<String, String> {
+    use crossterm::{
+        event::{read, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal,
+    };
+    let mut key = String::new();
+    if !io::stdin().is_terminal() {
+        return io::stdin()
+            .read_line(&mut key)
+            .map(|_| key)
+            .map_err(|_| "Cannot read endpoint key".into());
+    }
+    struct RestoreTerminal;
+    impl Drop for RestoreTerminal {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+            eprintln!();
+        }
+    }
+    if terminal::enable_raw_mode().is_err() {
+        return Err("Cannot disable terminal echo. Pipe the key on stdin.".into());
+    }
+    let _restore = RestoreTerminal;
+    eprint!("Endpoint API key: ");
+    loop {
+        match read() {
+            Ok(Event::Key(event)) if event.kind != KeyEventKind::Release => match event.code {
+                KeyCode::Enter => return Ok(key),
+                KeyCode::Esc => return Err("Login cancelled".into()),
+                KeyCode::Char('c' | 'd') if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Err("Login cancelled".into())
+                }
+                KeyCode::Char(character) => key.push(character),
+                KeyCode::Backspace => {
+                    key.pop();
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(_) => return Err("Cannot read endpoint key".into()),
+        }
+    }
+}
+
+async fn run(
+    cli: Cli,
+    stream: &mut headless::Stream,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let streaming = cli.output_format == "stream-json";
+    let interactive =
+        cli.output_format == "text" && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let allowed_tools = match cli
+        .allowed_tools
+        .as_deref()
+        .map(headless::allowed_tools)
+        .transpose()
+    {
+        Ok(list) => list,
+        Err(e) => return Err(format!("--allowed-tools: {e}")),
+    };
+    if cli.command.is_none() && cli.prompt.is_none() && cli.output_format != "text" {
+        return Err("--output-format requires --print".into());
+    }
     let paint = Paint::stdout();
     if matches!(&cli.command, Some(Commands::Update)) {
         return run_update().await;
+    }
+    if matches!(cli.command, Some(Commands::Acp { login: false })) {
+        return ronin_runtime::acp::run().await;
     }
     let home = user_home_dir();
     if cli.command.is_none()
@@ -300,13 +508,85 @@ async fn run() -> Result<(), String> {
     if cli.continue_session && cli.resume.is_some() {
         return Err("Use either --continue or --resume, not both.".into());
     }
-    let config = match load_config_with_overrides(&cwd, &home, cli.api_url.as_deref()) {
+    let mut config = match load_config_with_overrides(&cwd, &home, cli.api_url.as_deref()) {
         Ok(config) => config,
         Err(error) => return Err(error.to_string()),
     };
+    config.permission_mode = match cli.permission_mode.as_deref() {
+        Some("manual") => PermissionMode::Default,
+        Some("accept-edits") => PermissionMode::AcceptEdits,
+        Some("auto") => PermissionMode::Auto,
+        Some("plan") => PermissionMode::Plan,
+        _ => config.permission_mode,
+    };
+    for warning in &config.warnings {
+        if streaming {
+            stream.warning("configuration", warning, cancel)
+        } else {
+            eprintln!("Warning: {warning}");
+        }
+    }
     let permission_mode =
         resolve_permission_mode(config.permission_mode, cli.dangerously_skip_permissions);
     match cli.command {
+        Some(Commands::Mcp { command }) => {
+            return ronin_runtime::mcp_commands::run_mcp_command(command, &cwd, &home).await
+        }
+        Some(Commands::Hooks { command }) => {
+            return ronin_runtime::hooks::run_hook_command(&cwd, &home, command)
+        }
+        Some(Commands::Acp { .. }) => return login(&home, &config, None, paint).await,
+        Some(Commands::Skills { .. }) => {
+            let (catalog, warnings) = ronin_runtime::skills::SkillCatalog::load(&cwd, &home);
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            for (name, description) in catalog.list() {
+                println!("{name}  {description}");
+            }
+            return Ok(());
+        }
+        Some(Commands::Agents { .. }) => {
+            let (catalog, warnings) = ronin_runtime::agents::AgentCatalog::load(&cwd, &home);
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            for (name, description) in catalog.list() {
+                println!("{name}  {description}");
+            }
+            return Ok(());
+        }
+        Some(Commands::Endpoints { command }) => {
+            match command {
+                EndpointCommands::List => {
+                    for (name, url) in config.endpoints.list() {
+                        println!("{name}  {url}");
+                    }
+                }
+                EndpointCommands::Login { name } => {
+                    if !config.endpoints.list().any(|(id, _)| id == name) {
+                        return Err("Unknown endpoint".into());
+                    }
+                    let key = match read_endpoint_key() {
+                        Ok(key) => key,
+                        Err(error) => return Err(error),
+                    };
+                    if let Err(error) = config.endpoints.login(&name, key.trim()) {
+                        return Err(error);
+                    }
+                    println!("Stored credential for {name}.");
+                }
+                EndpointCommands::Logout { name } => {
+                    if let Err(error) = config.endpoints.logout(&name) {
+                        return Err(error);
+                    }
+                    println!(
+                        "Removed stored credential for {name}. Environment keys are unchanged."
+                    );
+                }
+            }
+            return Ok(());
+        }
         Some(Commands::Login { dev_user }) => {
             return login(&home, &config, dev_user, paint).await;
         }
@@ -346,12 +626,16 @@ async fn run() -> Result<(), String> {
         return providers(&harnesses, command, paint).await;
     }
     let web_search = config.web_search && !cli.no_web_search;
-    let ronin_credentials = load_credentials_for(&home, &config.api_url);
-    let ronin_authenticated = ronin_credentials.access_token.is_some()
-        || ronin_credentials.refresh_token.is_some()
-        || ronin_credentials.dev_user_id.is_some();
+    // In print mode hosted credentials are resolved lazily by the header provider.
+    let ronin_authenticated = cli.prompt.is_some() || {
+        let credentials = load_credentials_for(&home, &config.api_url);
+        credentials.access_token.is_some()
+            || credentials.refresh_token.is_some()
+            || credentials.dev_user_id.is_some()
+    };
     let manager = Arc::new(CredentialManager::new(&config.api_url, &home));
     let client = RoninApiClient::new(&config.api_url, manager)
+        .with_endpoints(config.endpoints.clone())
         .with_harnesses(harnesses.clone())
         .with_hosted_enabled(ronin_authenticated);
     if let Some(Commands::Doctor) = cli.command {
@@ -367,6 +651,7 @@ async fn run() -> Result<(), String> {
         cli.continue_session,
         cli.resume.as_deref(),
         config.theme,
+        interactive,
     )
     .await
     {
@@ -428,86 +713,111 @@ async fn run() -> Result<(), String> {
         },
     };
     if !io::stdin().is_terminal() {
-        let mut piped = String::new();
-        if let Err(error) = io::stdin().read_to_string(&mut piped) {
-            return Err(error.to_string());
-        }
+        // A pipe can stay open indefinitely. A detached reader lets signals
+        // interrupt this wait without tying up runtime shutdown.
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut input = String::new();
+            let _ = send.send(io::stdin().read_to_string(&mut input).map(|_| input));
+        });
+        let piped = tokio::select! {
+            _=cancel.cancelled()=>return Err("Cancelled".into()),
+            result=receive=>match result{
+                Ok(Ok(input))=>input,
+                Ok(Err(error))=>return Err(error.to_string()),
+                Err(error)=>return Err(error.to_string())
+            }
+        };
         if !piped.trim().is_empty() {
             prompt.push_str("\n\n<stdin>\n");
             prompt.push_str(piped.trim());
             prompt.push_str("\n</stdin>")
         }
     }
-    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let content = match headless::content(prompt, &cli.image) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
     let policy = match PermissionController::new(
         &cwd,
         &home,
         RoninConfig {
-            permission_mode,
+            // Only the filtered tools will exist. Auto still enforces deny rules.
+            permission_mode: if allowed_tools.is_some() && permission_mode != PermissionMode::Plan {
+                PermissionMode::Auto
+            } else {
+                permission_mode
+            },
             ..config.clone()
         },
         cli.dangerously_skip_permissions,
         interactive,
     ) {
         Ok(policy) => Arc::new(policy),
-        Err(error) => return Err(error),
+        Err(e) => return Err(e),
     };
-    for warning in policy.take_warnings() {
-        eprintln!("Warning: {warning}");
+    let extensions = Arc::new(Extensions::load(&cwd, &home, &config, vec![], cancel.clone()).await);
+    for warning in policy.take_warnings().iter().chain(&extensions.warnings) {
+        if streaming {
+            stream.warning("extension", warning, cancel)
+        } else {
+            eprintln!("Warning: {warning}");
+        }
     }
     let authorizer = Arc::new(TerminalPermissionAuthorizer::new(policy, interactive));
     let json_output = cli.output_format == "json";
-    let (event_tx, render_task) = if json_output {
-        (None, None)
-    } else {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Some(tx), Some(tokio::spawn(render_print_events(rx))))
-    };
-    // Ctrl+C cancels the run cooperatively so remote generations, tool
-    // subprocesses, and checkpoints shut down cleanly; a second Ctrl+C quits.
-    let cancel = CancellationToken::new();
-    let signal_task = {
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_err() {
-                return;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let render = async {
+        if streaming {
+            while let Some(event) = rx.recv().await {
+                stream.event(event, cancel);
             }
-            eprintln!("\nInterrupting… press Ctrl+C again to force quit.");
-            cancel.cancel();
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
+        } else if json_output {
+            while let Some(event) = rx.recv().await {
+                if let RunEvent::Warning(w) = event {
+                    eprintln!("Warning: {}", w.message)
+                }
             }
-        })
+        } else {
+            render_print_events(rx, cancel).await
+        }
     };
     let result = run_prompt(
         client,
         &config,
         store,
         RunRequest {
-            prompt: &prompt,
+            limits: RunLimits {
+                max_rounds: cli.max_rounds,
+                allowed_tools,
+            },
+            extensions: Some(extensions.clone()),
+            content,
+            reasoning_effort: cli.effort,
             model: &model,
             max_credits: cli.max_credits,
             dangerous: cli.dangerously_skip_permissions,
             cwd: &cwd,
             session,
-            cancel: Some(cancel),
-            event_tx,
+            cancel: Some(cancel.clone()),
+            event_tx: Some(tx),
             authorizer: Some(authorizer),
             web_search,
             questioner: None,
             source: "cli",
         },
-    )
-    .await;
-    signal_task.abort();
+    );
+    let (result, ()) = tokio::join!(result, render);
+    extensions.shutdown().await;
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => return Err(error),
     };
-    if let Some(task) = render_task {
-        let _ = task.await;
+    if streaming {
+        stream.result(&outcome, cancel)
+    } else {
+        print_outcome(&outcome, json_output, !json_output)
     }
-    print_outcome(&outcome, json_output, !json_output);
     if outcome.code != 0 {
         std::process::exit(outcome.code)
     }
@@ -515,17 +825,27 @@ async fn run() -> Result<(), String> {
 }
 
 /// Streams answer text to stdout and tool activity to stderr in `-p` mode.
-async fn render_print_events(mut rx: tokio::sync::mpsc::UnboundedReceiver<RunEvent>) {
+async fn render_print_events(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<RunEvent>,
+    cancel: &CancellationToken,
+) {
     use ronin_agent_core::AgentLoopEvent;
     while let Some(event) = rx.recv().await {
         match event {
             RunEvent::Agent(AgentLoopEvent::Delta(text)) => {
-                print!("{text}");
-                let _ = io::stdout().flush();
+                if write!(io::stdout(), "{text}")
+                    .and_then(|_| io::stdout().flush())
+                    .is_err()
+                {
+                    cancel.cancel();
+                }
             }
             RunEvent::Agent(AgentLoopEvent::ToolStart(name, _, _)) => eprintln!("\n→ {name}"),
-            RunEvent::Agent(AgentLoopEvent::ToolEnd(name, _, error, _, _, _)) => {
+            RunEvent::Agent(AgentLoopEvent::ToolEnd(name, _, error, ..)) => {
                 eprintln!("{} {name}", if error { "✗" } else { "✓" })
+            }
+            RunEvent::Warning(w) if w.code == "hook_warning" || w.code == "compaction_failed" => {
+                eprintln!("Warning: {}", w.message)
             }
             RunEvent::CompactionStarted { model } => {
                 eprintln!("\n↻ Compacting context with {model}…")
@@ -614,6 +934,13 @@ async fn doctor(
     let external_authenticated = provider_statuses.iter().any(|status| status.authenticated);
     if ronin_authenticated {
         check_row(paint, Check::Ok, "Credentials", "Ronin account");
+    } else if !config.endpoints.is_empty() {
+        check_row(
+            paint,
+            Check::Ok,
+            "Credentials",
+            "using configured endpoints",
+        );
     } else if external_authenticated {
         check_row(
             paint,
@@ -653,6 +980,9 @@ async fn doctor(
         }
     } else {
         check_row(paint, Check::Skip, "API", "skipped (not logged in)");
+    }
+    for (name, url) in config.endpoints.list() {
+        check_row(paint, Check::Ok, &format!("Endpoint {name}"), url);
     }
     for status in &provider_statuses {
         let (check, state) = provider_state(status);
@@ -1091,9 +1421,13 @@ async fn resolve_session(
     cont: bool,
     resume: Option<&str>,
     theme: ThemeMode,
+    interactive: bool,
 ) -> Result<Option<LocalSession>, String> {
     let session = if let Some(id) = resume {
         let id = if id.is_empty() {
+            if !interactive {
+                return Err("--resume requires an ID in non-interactive mode".into());
+            }
             match pick_session(store, cwd, theme).await {
                 Ok(id) => id,
                 Err(error) => return Err(error),
@@ -1115,7 +1449,7 @@ async fn resolve_session(
     }
     if let Some(s) = &session {
         if s.cwd != cwd.to_string_lossy() {
-            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            if !interactive || !io::stdout().is_terminal() {
                 return Err(format!("Session {} belongs to {}; resume it from that workspace or use an interactive terminal.",s.id,s.cwd));
             }
             eprint!(

@@ -205,8 +205,18 @@ pub fn create_mutation_tools(cwd: impl AsRef<Path>) -> Result<Vec<DynTool>, Stri
     ])
 }
 pub fn create_bash_tool(cwd: impl AsRef<Path>) -> Result<DynTool, String> {
+    bash_tool(cwd.as_ref(), false)
+}
+
+/// Shell for a protocol session. Child processes must never consume protocol
+/// input or leave background jobs running after the command returns.
+pub fn create_session_bash_tool(cwd: &Path) -> Result<DynTool, String> {
+    bash_tool(cwd, true)
+}
+
+fn bash_tool(cwd: &Path, session: bool) -> Result<DynTool, String> {
     match WorkspacePolicy::new(cwd) {
-        Ok(policy) => Ok(Arc::new(Bash(Arc::new(policy)))),
+        Ok(policy) => Ok(Arc::new(Bash { policy, session })),
         Err(error) => Err(error),
     }
 }
@@ -620,6 +630,14 @@ impl AgentTool for Mutation {
     fn kind(&self) -> AgentToolKind {
         AgentToolKind::Edit
     }
+    async fn proposed_change(&self, args: &Value) -> Option<FileChange> {
+        let tool = self.clone();
+        let args = args.clone();
+        match tokio::task::spawn_blocking(move || tool.plan(&args, false)).await {
+            Ok(Ok((_, change, _))) => Some(change),
+            _ => None,
+        }
+    }
     async fn describe_permission(
         &self,
         args: &Value,
@@ -666,6 +684,7 @@ impl AgentTool for Mutation {
         };
         let undo_bytes = change.before.as_ref().map_or(0, String::len) + change.after.len();
         ToolResult {
+            images: vec![],
             result: format!("{} updated {}.", self.tool_name(), change.path),
             is_error: false,
             metadata: ToolResultMetadata {
@@ -848,6 +867,14 @@ async fn terminate_command(child: &mut tokio::process::Child, mut reason: String
             }
         }
     }
+    // Killing PowerShell alone would leave the programs it started running.
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("taskkill.exe")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .output()
+            .await;
+    }
     // The group signal may already have terminated the child. Always wait either way.
     let killed = child.kill().await;
     if let Err(error) = child.wait().await {
@@ -859,7 +886,25 @@ async fn terminate_command(child: &mut tokio::process::Child, mut reason: String
     ToolResult::error(reason)
 }
 
-struct Bash(Arc<WorkspacePolicy>);
+struct Bash {
+    policy: WorkspacePolicy,
+    session: bool,
+}
+
+#[cfg(unix)]
+struct ShellGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for ShellGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: setpgid isolated this command and all inherited children.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
 #[async_trait]
 impl AgentTool for Bash {
     fn definition(&self) -> AgentToolDefinition {
@@ -884,7 +929,7 @@ impl AgentTool for Bash {
             Err(error) => return Err(error),
         };
         let cwd = directory_arg(args, "cwd");
-        if let Err(error) = self.0.resolve_existing(cwd, true) {
+        if let Err(error) = self.policy.resolve_existing(cwd, true) {
             return Err(format!("Invalid working directory: {error}"));
         }
         Ok(Some(ToolPermissionDescription {
@@ -909,7 +954,7 @@ impl AgentTool for Bash {
             Err(e) => return ToolResult::error(e),
         };
         let cwd = directory_arg(args, "cwd");
-        let (abs, _) = match self.0.resolve_existing(cwd, true) {
+        let (abs, _) = match self.policy.resolve_existing(cwd, true) {
             Ok(v) => v,
             Err(e) => return ToolResult::error(e),
         };
@@ -938,6 +983,9 @@ impl AgentTool for Bash {
         if cancel.is_cancelled() {
             return ToolResult::error("Command aborted.");
         }
+        if self.session {
+            process.stdin(std::process::Stdio::null());
+        }
         let mut child = match process
             .arg(command)
             .current_dir(abs)
@@ -949,6 +997,8 @@ impl AgentTool for Bash {
             Ok(v) => v,
             Err(e) => return ToolResult::error(format!("Failed to start command: {e}")),
         };
+        #[cfg(unix)]
+        let _group = ShellGroup(child.id().filter(|_| self.session));
         let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
             (Some(stdout), Some(stderr)) => (stdout, stderr),
             _ => {
@@ -996,9 +1046,11 @@ impl AgentTool for Bash {
             if err.is_empty() { "(empty)" } else { &err }
         ));
         ToolResult {
+            images: vec![],
             result: text,
             is_error: !status.success(),
             metadata: crate::ToolResultMetadata {
+                cost_micro: None,
                 exit_code: status.code(),
                 truncated: output_truncated,
                 affected_paths: vec![],

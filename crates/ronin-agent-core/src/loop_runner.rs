@@ -63,8 +63,31 @@ pub enum AgentLoopEvent {
     GenerationStart(u32, String),
     Delta(String),
     Reasoning(String),
+    /// Emitted before policy checks for every call.
+    ToolRequested {
+        name: String,
+        arguments: String,
+        call_id: String,
+    },
+    /// The tool never ran. The same reason is recorded in its result message.
+    ToolRejected {
+        name: String,
+        call_id: String,
+        reason: String,
+        /// Policy refused the call: a hook, the authorizer, or an unavailable tool.
+        /// False for invalid arguments, cancellation and deferred calls.
+        denied: bool,
+    },
     ToolStart(String, String, String),
-    ToolEnd(String, String, bool, String, u64, crate::ToolResultMetadata),
+    ToolEnd(
+        String,
+        String,
+        bool,
+        String,
+        u64,
+        ToolResultMetadata,
+        Vec<ToolImage>,
+    ),
     Citation(SourceCitation),
     RoundCost(u64, u64),
     RoundUsage(TokenUsage, Option<f64>),
@@ -88,7 +111,14 @@ pub struct AgentLoopOptions {
     pub messages: Vec<AgentMessage>,
     pub tools: Vec<DynTool>,
     pub max_rounds: u32,
-    pub max_credits_micro: Option<u64>,
+    /// Shared spending limit, including child generations.
+    pub budget: Arc<CostBudget>,
+    /// Whether tool images may be included in the next generation.
+    pub supports_images: bool,
+    /// Model-specific effort sent on each fresh completion.
+    pub reasoning_effort: Option<String>,
+    /// Optional policy and observation hooks for fresh and resumed calls.
+    pub hooks: Option<Arc<dyn ToolHooks>>,
     pub temperature: Option<f64>,
     pub max_output_tokens: Option<u32>,
     pub context_window: Option<u64>,
@@ -146,9 +176,9 @@ pub async fn run_agent_loop(
         &tool_map,
         &mut messages,
         0,
-        cost,
-        &last_usage,
-        context_percent,
+        &mut cost,
+        (&last_usage, context_percent),
+        false,
     )
     .await;
     let mut resume = options.resume_generation_id.take();
@@ -166,9 +196,7 @@ pub async fn run_agent_loop(
                 AgentStopReason::Aborted,
             ));
         }
-        let remaining_cost_micro = options
-            .max_credits_micro
-            .map(|cap| cap.saturating_sub(cost));
+        let remaining_cost_micro = options.budget.remaining();
         if remaining_cost_micro == Some(0) {
             return Ok(finish(
                 &options,
@@ -208,6 +236,7 @@ pub async fn run_agent_loop(
                 max_output_tokens: options.max_output_tokens,
                 max_cost_micro: remaining_cost_micro,
                 temperature: options.temperature,
+                reasoning_effort: options.reasoning_effort.clone(),
             };
             options
                 .client
@@ -216,6 +245,20 @@ pub async fn run_agent_loop(
         };
         let stream = match completion {
             Ok(stream) => stream,
+            // The client can price the prompt, so it may find the rest of the budget too small.
+            Err(error) if error.code == "budget_exhausted" => {
+                return Ok(finish(
+                    &options,
+                    messages,
+                    final_text,
+                    round,
+                    cost,
+                    last_usage,
+                    context_percent,
+                    sources,
+                    AgentStopReason::BudgetExhausted,
+                ))
+            }
             Err(error) => return Err(error),
         };
         emit(
@@ -243,6 +286,7 @@ pub async fn run_agent_loop(
         let mut events = stream.events;
         let mut text = String::new();
         let mut calls = Vec::new();
+        let mut reasoning = None;
         let mut reason = FinishReason::Complete;
         loop {
             let event = tokio::select! {
@@ -268,6 +312,12 @@ pub async fn run_agent_loop(
                 }
                 GenerationStreamEvent::Reasoning { text } => {
                     emit(&options, AgentLoopEvent::Reasoning(text))
+                }
+                GenerationStreamEvent::ReasoningData { fields } => {
+                    reasoning = Some(AssistantReasoning {
+                        model: options.model.clone(),
+                        fields,
+                    });
                 }
                 GenerationStreamEvent::Citation {
                     url,
@@ -311,7 +361,8 @@ pub async fn run_agent_loop(
                         last_usage = Some(u);
                     }
                     if let Some(c) = cost_micro {
-                        cost += c;
+                        options.budget.add(c);
+                        cost = cost.saturating_add(c);
                         emit(&options, AgentLoopEvent::RoundCost(c, cost));
                     }
                 }
@@ -337,62 +388,44 @@ pub async fn run_agent_loop(
         } else {
             None
         };
-        if let Some(stop_reason) = stop_reason {
-            if !text.is_empty() {
-                messages.push(AgentMessage::Assistant {
-                    content: text,
-                    tool_calls: None,
-                });
-            }
-            return Ok(finish(
-                &options,
-                messages,
-                final_text,
-                round + 1,
-                cost,
-                last_usage,
-                context_percent,
-                sources,
-                stop_reason,
-            ));
-        }
-        messages.push(AgentMessage::Assistant {
-            content: text,
-            tool_calls: Some(calls.clone()),
-        });
-        checkpoint(
-            &options,
-            "after_round",
-            &messages,
-            round + 1,
-            cost,
-            None,
-            &last_usage,
-            context_percent,
-            None,
-        );
-        let interaction = interaction_call_id(&tool_map, &calls);
-        for call in calls {
-            let outcome = execute_call(&options, &tool_map, &call, interaction.as_deref()).await;
-            messages.push(AgentMessage::Tool {
-                tool_call_id: call.id,
-                content: outcome,
+        let has_calls = !calls.is_empty();
+        if has_calls || !text.is_empty() || reasoning.is_some() {
+            messages.push(AgentMessage::Assistant {
+                content: text,
+                tool_calls: has_calls.then_some(calls),
+                reasoning,
             });
-            checkpoint(
-                &options,
-                "after_tool",
-                &messages,
-                round + 1,
-                cost,
-                None,
-                &last_usage,
-                context_percent,
-                None,
-            );
         }
-        let stop_reason = if options.cancel.is_cancelled() {
+        if has_calls {
+            if stop_reason.is_none() {
+                checkpoint(
+                    &options,
+                    "after_round",
+                    &messages,
+                    round + 1,
+                    cost,
+                    None,
+                    &last_usage,
+                    context_percent,
+                    None,
+                );
+            }
+            execute_pending(
+                &options,
+                &tool_map,
+                &mut messages,
+                round + 1,
+                &mut cost,
+                (&last_usage, context_percent),
+                stop_reason.is_some(),
+            )
+            .await;
+        }
+        let stop_reason = if let Some(stop) = stop_reason {
+            stop
+        } else if options.cancel.is_cancelled() {
             AgentStopReason::Aborted
-        } else if options.max_credits_micro.is_some_and(|cap| cost >= cap) {
+        } else if options.budget.is_exhausted() {
             AgentStopReason::BudgetExhausted
         } else if context_percent.is_some_and(|p| p >= options.context_limit_ratio) {
             AgentStopReason::ContextLimit
@@ -433,39 +466,85 @@ async fn execute_call(
     tools: &std::collections::HashMap<String, DynTool>,
     call: &AgentToolCall,
     exclusive_interaction_id: Option<&str>,
-) -> String {
-    // Both batch loops need a result for every call so it cannot replay on the next prompt.
+    cost: &mut u64,
+    stopped: bool,
+) -> MessageContent {
+    emit(
+        options,
+        AgentLoopEvent::ToolRequested {
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            call_id: call.id.clone(),
+        },
+    );
+    let reject = |denied: bool, reason: String| {
+        emit(
+            options,
+            AgentLoopEvent::ToolRejected {
+                name: call.name.clone(),
+                call_id: call.id.clone(),
+                reason: reason.clone(),
+                denied,
+            },
+        );
+        MessageContent::Text(reason)
+    };
+    let cancelled = || reject(false, "Cancelled by user.".into());
     if options.cancel.is_cancelled() {
-        return "Cancelled by user.".into();
+        return cancelled();
+    }
+    if stopped {
+        return reject(false, "Generation ended before tool execution.".into());
     }
     if exclusive_interaction_id.is_some_and(|id| id != call.id) {
-        return serde_json::json!({
+        return reject(false, serde_json::json!({
             "error": {
                 "code": "deferred_for_user_input",
                 "message": "This tool was not executed because ask_user must run alone. Reconsider and retry it after reading the user's answer."
             }
-        })
-        .to_string();
+        }).to_string());
     }
     let Some(tool) = tools.get(&call.name) else {
-        return format!("Unknown tool: {}", call.name);
+        return reject(true, format!("Unknown tool: {}", call.name));
     };
     let args = match parse_tool_args(&call.arguments) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return reject(false, e),
     };
-    if matches!(tool.kind(), AgentToolKind::Edit | AgentToolKind::Shell) {
-        let desc = match tool.describe_permission(&args).await {
-            Ok(v) => v,
-            Err(e) => return format!("Tool authorization failed: {e}"),
-        };
-        let allowed = match &options.authorizer {
-            Some(a) => a.authorize(tool.as_ref(), &args, desc.as_ref()).await,
-            None => false,
-        };
-        if !allowed {
-            return "Permission denied for this tool call. Ask before retrying, or take another approach.".into();
+    let tool = tool.as_ref();
+    if let Some(hooks) = &options.hooks {
+        tokio::select! {
+            biased;
+            _ = options.cancel.cancelled() => return cancelled(),
+            decision = hooks.before_tool(tool, &args, &call.id, &options.cancel) => {
+                if let Err(reason) = decision { return reject(true, reason); }
+            }
         }
+    }
+    if !matches!(tool.kind(), AgentToolKind::Read | AgentToolKind::Interact) {
+        let permission = async {
+            let desc = match tool.describe_permission(&args).await {
+                Ok(v) => v,
+                Err(e) => return Err((false, format!("Tool authorization failed: {e}"))),
+            };
+            if let Some(authorizer) = &options.authorizer {
+                if authorizer
+                    .authorize(tool, &args, desc.as_ref(), &call.id)
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            Err((true, "Permission denied for this tool call. Ask before retrying, or take another approach.".into()))
+        };
+        tokio::select! {
+            biased;
+            _ = options.cancel.cancelled() => return cancelled(),
+            decision = permission => if let Err((denied, reason)) = decision { return reject(denied, reason); }
+        }
+    }
+    if options.cancel.is_cancelled() {
+        return cancelled();
     }
     if let Some(on_event) = &options.on_event {
         on_event(AgentLoopEvent::ToolStart(
@@ -475,25 +554,52 @@ async fn execute_call(
         ));
     }
     let started = std::time::Instant::now();
-    // Permission prompts and ToolStart callbacks can cancel the current call.
-    let result = if options.cancel.is_cancelled() {
-        ToolResult::error("Tool call aborted.")
-    } else {
-        tool.execute(&args, &options.cancel).await
-    };
+    if options.cancel.is_cancelled() {
+        return cancelled();
+    }
+    let mut result = tool.execute(&args, &options.cancel).await;
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    if let Some(hooks) = &options.hooks {
+        hooks
+            .after_tool(tool, &args, &call.id, &result, &options.cancel)
+            .await;
+    }
+    if let Some(child_cost) = result.metadata.cost_micro {
+        *cost = cost.saturating_add(child_cost);
+    }
+    if !options.supports_images && !result.images.is_empty() {
+        result.is_error = true;
+        result.result = format!(
+            "Model {} cannot receive {} image(s) returned by this tool.\n{}",
+            options.model,
+            result.images.len(),
+            result.result
+        );
+    }
     if let Some(on_event) = &options.on_event {
-        // The metadata is not needed after this event, so move it instead of cloning
-        // potentially large file snapshots and captured output.
         on_event(AgentLoopEvent::ToolEnd(
             call.name.clone(),
             result.result.clone(),
             result.is_error,
             call.id.clone(),
-            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            elapsed_ms,
             result.metadata,
+            result.images.clone(),
         ));
     }
-    result.result
+    if result.images.is_empty() || !options.supports_images {
+        return result.result.into();
+    }
+    let mut parts = vec![ContentPart::Text {
+        text: result.result,
+    }];
+    parts.extend(
+        result
+            .images
+            .into_iter()
+            .map(|ToolImage { mime_type, data }| ContentPart::Image { mime_type, data }),
+    );
+    MessageContent::Parts(parts)
 }
 
 async fn execute_pending(
@@ -501,9 +607,9 @@ async fn execute_pending(
     tools: &std::collections::HashMap<String, DynTool>,
     messages: &mut Vec<AgentMessage>,
     rounds: u32,
-    cost: u64,
-    usage: &Option<TokenUsage>,
-    context: Option<f64>,
+    cost: &mut u64,
+    (usage, context): (&Option<TokenUsage>, Option<f64>),
+    stopped: bool,
 ) {
     let Some((idx, calls)) = messages.iter().enumerate().rev().find_map(|(i, m)| {
         if let AgentMessage::Assistant {
@@ -531,7 +637,8 @@ async fn execute_pending(
     let exclusive = interaction_call_id(tools, &calls);
     for call in calls {
         if !completed.contains(&call.id) {
-            let value = execute_call(options, tools, &call, exclusive.as_deref()).await;
+            let value =
+                execute_call(options, tools, &call, exclusive.as_deref(), cost, stopped).await;
             messages.push(AgentMessage::Tool {
                 tool_call_id: call.id,
                 content: value,
@@ -541,7 +648,7 @@ async fn execute_pending(
                 "after_tool",
                 messages,
                 rounds,
-                cost,
+                *cost,
                 None,
                 usage,
                 context,

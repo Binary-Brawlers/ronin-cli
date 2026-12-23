@@ -65,6 +65,7 @@ impl PermissionAuthorizer for TuiAuthorizer {
         tool: &dyn AgentTool,
         _: &Value,
         description: Option<&ToolPermissionDescription>,
+        _call_id: &str,
     ) -> bool {
         if let Some(decision) = self.policy.preauthorize(tool, description) {
             return decision;
@@ -1326,6 +1327,9 @@ mod tests {
             display_name: "GPT".into(),
             category: "chat".into(),
             supports_tools: true,
+            supports_images: false,
+            max_output_tokens: None,
+            reasoning_efforts: vec![],
             context_window: 200_000,
             credit_price_micro: Some(3),
         }];
@@ -1493,6 +1497,9 @@ mod tests {
                 display_name: format!("Model {index:02}"),
                 category: "chat".into(),
                 supports_tools: true,
+                supports_images: false,
+                max_output_tokens: None,
+                reasoning_efforts: vec![],
                 context_window: 128_000,
                 credit_price_micro: None,
             })
@@ -1573,7 +1580,7 @@ mod tests {
             warning: None,
         };
         let args = serde_json::json!({"command": "rm -rf build"});
-        let pending = authorizer.authorize(&ShellTool, &args, Some(&description));
+        let pending = authorizer.authorize(&ShellTool, &args, Some(&description), "call");
         tokio::pin!(pending);
         // The prompt is delivered to the UI and left unanswered…
         let held = tokio::select! {
@@ -1591,7 +1598,7 @@ mod tests {
         // A cancelled turn never opens another prompt.
         assert!(
             !authorizer
-                .authorize(&ShellTool, &args, Some(&description))
+                .authorize(&ShellTool, &args, Some(&description), "call")
                 .await
         );
         assert!(rx.try_recv().is_err());

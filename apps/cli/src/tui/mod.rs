@@ -38,6 +38,7 @@ use crate::{
     client::RoninApiClient,
     config::{load_config_with_overrides, PermissionMode, RoninConfig, ThemeMode},
     context::init_content,
+    extensions::Extensions,
     permissions::{resolve_permission_mode, PermissionController},
     run::{compact_session, is_project_instruction, run_prompt, RunRequest},
     storage::{user_home_dir, LocalSession, SessionStore},
@@ -73,7 +74,14 @@ pub async fn run_tui(
         Err(error) => return Err(error),
     };
     let permission_mode = resolve_permission_mode(config.permission_mode, dangerous);
+    let startup = CancellationToken::new();
+    let mut loading = tokio::spawn({
+        let (cwd, config, cancel) = (cwd.to_path_buf(), config.clone(), startup.clone());
+        async move { Arc::new(Extensions::load(&cwd, &user_home_dir(), &config, vec![], cancel).await) }
+    });
     let mut app = App {
+        extensions: None,
+        effort: None,
         client,
         config,
         store,
@@ -88,7 +96,19 @@ pub async fn run_tui(
         permission_mode,
         branch: git_branch(cwd),
     };
-    let result = app.run(&mut screen, model).await;
+    let result = app.run(&mut screen, model, &mut loading).await;
+    // Shut down before cancelling: cancellation kills servers without a graceful exit.
+    if let Some(ext) = app.extensions {
+        ext.shutdown().await
+    } else {
+        startup.cancel();
+        // A finished handle may already have been consumed; dropping it stops the servers.
+        if !loading.is_finished() {
+            if let Ok(ext) = loading.await {
+                ext.shutdown().await
+            }
+        }
+    }
     screen.close();
     result
 }
@@ -126,6 +146,8 @@ enum Flow {
 
 /// Mutable state of one interactive session.
 struct App<'a> {
+    extensions: Option<Arc<Extensions>>,
+    effort: Option<String>,
     client: RoninApiClient,
     config: RoninConfig,
     store: Arc<SessionStore>,
@@ -142,7 +164,12 @@ struct App<'a> {
 }
 
 impl App<'_> {
-    async fn run(&mut self, screen: &mut Screen, model: Option<String>) -> Result<i32, String> {
+    async fn run(
+        &mut self,
+        screen: &mut Screen,
+        model: Option<String>,
+        loading: &mut tokio::task::JoinHandle<Arc<Extensions>>,
+    ) -> Result<i32, String> {
         self.model = match model {
             Some(model) => model,
             None => match model_picker(screen, &self.client, "").await {
@@ -173,24 +200,47 @@ impl App<'_> {
                 self.session.as_ref(),
                 &screen.theme,
             );
-            let input =
-                match read_input(screen, &mut composer, &status, &mut self.permission_mode).await {
-                    Ok(Some(input)) => input,
-                    Ok(None) => {
-                        if self.session.is_some() {
-                            note(
-                                screen,
-                                "Session saved — run `ronin --continue` to pick it back up.",
-                                Tone::Muted,
-                            );
-                        }
-                        return Ok(0);
+            let input = tokio::select! {
+              result=&mut *loading,if self.extensions.is_none()=>{
+                 let ext=match result{Ok(ext)=>ext,Err(e)=>return Err(e.to_string())};
+                 for message in &ext.warnings{note(screen,message,Tone::Warning)}
+                 self.extensions=Some(ext);
+                 continue
+              }
+              input=read_input(screen,&mut composer,&status,&mut self.permission_mode)=>input
+            };
+            let input = match input {
+                Ok(Some(input)) => input,
+                Ok(None) => {
+                    if self.session.is_some() {
+                        note(
+                            screen,
+                            "Session saved — run `ronin --continue` to pick it back up.",
+                            Tone::Muted,
+                        );
                     }
-                    Err(error) => return Err(error),
-                };
+                    return Ok(0);
+                }
+                Err(error) => return Err(error),
+            };
             let value = input.trim();
             if value.is_empty() {
                 continue;
+            }
+            // Leaving must not wait for a slow MCP server to start.
+            if matches!(value, "/exit" | "/quit") {
+                commit_user_prompt(screen, value);
+                return Ok(0);
+            }
+            if self.extensions.is_none() {
+                let ext = match (&mut *loading).await {
+                    Ok(ext) => ext,
+                    Err(e) => return Err(e.to_string()),
+                };
+                for message in &ext.warnings {
+                    note(screen, message, Tone::Warning)
+                }
+                self.extensions = Some(ext);
             }
             commit_user_prompt(screen, value);
             if value.starts_with('/') {
@@ -262,17 +312,95 @@ impl App<'_> {
                 );
             }
             "/model" | "/models" => self.pick_model(screen).await,
+            "/mcp" | "/skills" | "/agents" => {
+                if let Some(ext) = &self.extensions {
+                    let lines: Vec<String> = match value {
+                        "/mcp" => ext
+                            .mcp
+                            .status()
+                            .into_iter()
+                            .map(|s| {
+                                format!(
+                                    "{}  {}  {} tools",
+                                    s.name,
+                                    serde_json::json!(s.state),
+                                    s.tool_count
+                                )
+                            })
+                            .collect(),
+                        "/skills" => ext
+                            .skills
+                            .list()
+                            .map(|(name, desc)| format!("/{name}  {desc}"))
+                            .collect(),
+                        _ => ext
+                            .agents
+                            .list()
+                            .map(|(name, desc)| format!("{name}  {desc}"))
+                            .collect(),
+                    };
+                    if lines.is_empty() {
+                        note(screen, "None configured.", Tone::Muted)
+                    }
+                    for line in lines {
+                        note(screen, &line, Tone::Muted)
+                    }
+                }
+            }
             "/sessions" => self.switch_session(screen).await,
             _ => {
                 if let Some(rest) = value.strip_prefix("/model ") {
                     self.set_model(screen, rest.trim()).await;
+                } else if value == "/effort" || value.starts_with("/effort ") {
+                    let level = value.trim_start_matches("/effort").trim();
+                    match self.client.resolve_model(&self.model).await {
+                        Ok(Some(m)) if !m.reasoning_efforts.is_empty() => {
+                            if m.reasoning_efforts.iter().any(|v| v == level) {
+                                self.effort = Some(level.to_owned());
+                                note(screen, &format!("Effort set to {level}."), Tone::Success)
+                            } else {
+                                note(
+                                    screen,
+                                    &format!(
+                                        "Available effort levels are {}.",
+                                        m.reasoning_efforts.join(", ")
+                                    ),
+                                    Tone::Muted,
+                                )
+                            }
+                        }
+                        _ => note(
+                            screen,
+                            "This model has no available effort levels.",
+                            Tone::Warning,
+                        ),
+                    }
                 } else if is_init_command(value) {
                     let force = value.split_whitespace().any(|part| part == "--force");
                     match self.init(screen, force).await {
                         Ok(()) => note(screen, "Created RONIN.md.", Tone::Success),
                         Err(error) => note(screen, &error, Tone::Error),
                     }
-                } else {
+                } else if let Some(ext) = &self.extensions {
+                    let command = value.trim_start_matches('/');
+                    let (name, args) = command
+                        .split_once(char::is_whitespace)
+                        .map_or((command, ""), |v| v);
+                    if ext.skills.list().any(|(id, _)| id == name) {
+                        if crate::harness::HarnessRegistry::handles_model(&self.model) {
+                            note(
+                                screen,
+                                "Skills are unavailable with native harness models.",
+                                Tone::Warning,
+                            );
+                            return Flow::Continue;
+                        }
+                        match ext.skills.expand(name, args.trim()) {
+                            Ok(prompt) => self.submit_prompt(screen, &prompt).await,
+                            Err(e) => note(screen, &e, Tone::Error),
+                        }
+                        return Flow::Continue;
+                    }
                     note(
                         screen,
                         &format!("Unknown command {value}. Type / to browse commands or /help."),
@@ -388,15 +516,31 @@ impl App<'_> {
         note(screen, "Compacting context…", Tone::Muted);
         // Draw once so the user sees the request is in flight.
         let _ = screen.draw(|_| {});
-        match compact_session(
+        let budget = ronin_agent_core::CostBudget::new(
+            self.max_credits
+                .or(self.config.max_credits)
+                .map(|n| (n * 1e6).round() as u64),
+        );
+        let cancel = CancellationToken::new();
+        let operation = compact_session(
             &self.client,
             &self.store,
             current.clone(),
             &internal,
-            self.max_credits.or(self.config.max_credits),
-        )
-        .await
-        {
+            &budget,
+            &cancel,
+        );
+        tokio::pin!(operation);
+        let result = loop {
+            tokio::select! {
+              result=&mut operation=>break result,
+              event=next_input(&mut screen.events)=>match event{
+                Ok(Event::Key(key)) if key.code==KeyCode::Esc || (key.code==KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))=>cancel.cancel(),
+                Err(_)=>cancel.cancel(),_=>{}
+              }
+            }
+        };
+        match result {
             Ok(next) => {
                 self.session = Some(next);
                 note(screen, "Context compacted.", Tone::Success);
@@ -411,6 +555,7 @@ impl App<'_> {
     async fn pick_model(&mut self, screen: &mut Screen) {
         match model_picker(screen, &self.client, &self.model).await {
             Ok(Some(next)) => {
+                self.effort = None;
                 self.model = next;
                 note(
                     screen,
@@ -438,6 +583,7 @@ impl App<'_> {
         };
         match models.iter().find(|model| model.model_id == model_id) {
             Some(model) if model.supports_tools => {
+                self.effort = None;
                 self.model = model.model_id.clone();
                 note(screen, &format!("Model set to {}.", self.model), Tone::Muted);
             }
@@ -512,6 +658,7 @@ impl App<'_> {
                     Some(title) => title.clone(),
                     None => "Untitled session".into(),
                 };
+                self.effort = None;
                 self.model = next.model.clone();
                 note(
                     screen,
@@ -626,7 +773,7 @@ impl App<'_> {
         match self.run_turn(screen, prompt, session).await {
             Ok((code, next)) => {
                 self.session = Some(next);
-                if code != 0 {
+                if code != 0 && code != 7 {
                     note(screen, "Turn stopped before completion.", Tone::Warning);
                 }
             }
@@ -684,13 +831,18 @@ impl App<'_> {
             let max_credits = self.max_credits;
             let dangerous = self.bypass();
             let web_search = self.web_search;
+            let extensions = self.extensions.clone();
+            let reasoning_effort = self.effort.clone();
             tokio::spawn(async move {
                 run_prompt(
                     client,
                     &config,
                     store,
                     RunRequest {
-                        prompt: &prompt,
+                        limits: Default::default(),
+                        extensions,
+                        content: prompt.into(),
+                        reasoning_effort,
                         model: &model,
                         max_credits,
                         dangerous,

@@ -24,13 +24,17 @@ use tokio::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Slash commands offered by the autocomplete menu, with one-line help.
-pub(crate) const SLASH_COMMANDS: [(&str, &str); 12] = [
+pub(crate) const SLASH_COMMANDS: [(&str, &str); 16] = [
     ("/help", "Show commands and shortcuts"),
     ("/model", "Pick a model, or /model <id> to switch"),
     ("/models", "Browse every available model"),
     ("/sessions", "Switch to another session in this workspace"),
     ("/diff", "Show file changes from the latest turn"),
     ("/undo", "Undo file changes from the latest turn"),
+    ("/mcp", "List MCP servers"),
+    ("/skills", "List skills to run with /<skill>"),
+    ("/agents", "List available agents"),
+    ("/effort", "Choose a reasoning effort level"),
     ("/compact", "Summarize the context to free space"),
     ("/clear", "Clear the conversation history"),
     ("/cost", "Show credits spent in this session"),

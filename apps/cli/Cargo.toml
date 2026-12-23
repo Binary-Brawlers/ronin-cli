@@ -22,6 +22,7 @@ default = ["cli-ui"]
 cli-ui = ["dep:clap", "dep:crossterm", "dep:ratatui", "dep:unicode-segmentation", "dep:unicode-width"]
 
 [dependencies]
+agent-client-protocol.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -33,7 +34,9 @@ fs2.workspace = true
 keyring.workspace = true
 ratatui = { workspace = true, optional = true }
 reqwest.workspace = true
+rmcp.workspace = true
 ronin-agent-core = { path = "../../crates/ronin-agent-core" }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
@@ -51,6 +54,8 @@ uuid.workspace = true
 
 # The updater extracts .zip releases on Windows and .tar.gz releases elsewhere.
 [target.'cfg(windows)'.dependencies]
+# `zip` leaves the choice of compression backend to us; flate2's default features provide one.
+flate2.workspace = true
 self-replace.workspace = true
 zip.workspace = true
 

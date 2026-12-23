@@ -28,6 +28,7 @@ impl PermissionAuthorizer for TerminalPermissionAuthorizer {
         tool: &dyn AgentTool,
         _: &Value,
         description: Option<&ToolPermissionDescription>,
+        _call_id: &str,
     ) -> bool {
         if let Some(decision) = self.policy.preauthorize(tool, description) {
             return decision;

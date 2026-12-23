@@ -199,33 +199,43 @@ impl PermissionController {
         tool: &dyn AgentTool,
         description: Option<&ToolPermissionDescription>,
     ) -> Option<bool> {
-        // Bypass is only ever granted by an explicit --dangerously-skip-permissions.
-        // A Yolo mode from config alone behaves like Default.
-        let mode = if self.config.permission_mode == PermissionMode::Yolo {
-            if self.dangerous {
-                return Some(true);
-            }
-            PermissionMode::Default
-        } else {
-            self.config.permission_mode
-        };
+        self.preauthorize_in(self.config.permission_mode, tool, description)
+    }
+
+    pub(crate) fn preauthorize_in(
+        &self,
+        mode: PermissionMode,
+        tool: &dyn AgentTool,
+        description: Option<&ToolPermissionDescription>,
+    ) -> Option<bool> {
         let name = tool.name();
         let is_named = |tools: &[String]| tools.iter().any(|tool| tool.as_str() == name);
         if is_named(&self.config.denied_tools) {
             return Some(false);
         }
-        if tool.kind() == AgentToolKind::Read {
+        // Bypass is only ever granted by an explicit --dangerously-skip-permissions.
+        // A Yolo mode from config alone behaves like Default.
+        let mode = if mode == PermissionMode::Yolo {
+            if self.dangerous {
+                return Some(true);
+            }
+            PermissionMode::Default
+        } else {
+            mode
+        };
+        if matches!(tool.kind(), AgentToolKind::Read | AgentToolKind::Delegate) {
             return Some(true);
         }
         // Plan mode is read-only: it outranks allow rules and stored grants.
         if mode == PermissionMode::Plan {
             return Some(false);
         }
-        let desc = match description {
-            Some(desc) => desc,
-            None => return None,
-        };
-        let raw_command = (tool.kind() == AgentToolKind::Shell).then(|| raw_shell_command(desc));
+        if description.is_none() && tool.kind() != AgentToolKind::External {
+            return None;
+        }
+        let raw_command = description
+            .filter(|_| tool.kind() == AgentToolKind::Shell)
+            .map(raw_shell_command);
         let command = raw_command.map(normalize_command);
         if raw_command.is_some_and(|c| matches_deny_rule(c, &self.denied_command_rules)) {
             return Some(false);
@@ -238,7 +248,7 @@ impl PermissionController {
         let allowed = is_named(&self.config.allowed_tools)
             || raw_command.is_some_and(|c| matches_normalized_rule(c, &self.allowed_command_rules))
             || grants.is_some_and(|g| {
-                if tool.kind() == AgentToolKind::Edit {
+                if matches!(tool.kind(), AgentToolKind::Edit | AgentToolKind::External) {
                     is_named(&g.allowed_tools)
                 } else {
                     !is_multiline
@@ -264,7 +274,7 @@ impl PermissionController {
         let name = tool.name();
         let command = (tool.kind() == AgentToolKind::Shell)
             .then(|| normalize_command(&description.persistence_key));
-        let is_edit = tool.kind() == AgentToolKind::Edit;
+        let grants_by_name = matches!(tool.kind(), AgentToolKind::Edit | AgentToolKind::External);
         self.mutate_store(|store| {
             let grants =
                 store
@@ -275,7 +285,7 @@ impl PermissionController {
                         ..Default::default()
                     });
             let mut changed = false;
-            if is_edit {
+            if grants_by_name {
                 if !grants
                     .allowed_tools
                     .iter()
@@ -376,6 +386,7 @@ impl PermissionAuthorizer for PermissionController {
         tool: &dyn AgentTool,
         _: &Value,
         description: Option<&ToolPermissionDescription>,
+        _call_id: &str,
     ) -> bool {
         if let Some(decision) = self.preauthorize(tool, description) {
             return decision;
@@ -724,6 +735,42 @@ mod tests {
             Some(true)
         );
         assert_eq!(bypass.preauthorize(&read, None), Some(true));
+    }
+
+    #[test]
+    fn external_grants_are_exact_and_delegation_respects_denials() {
+        let home = temp_dir();
+        let cwd = temp_dir();
+        let external = FakeTool {
+            name: "remote_read",
+            kind: AgentToolKind::External,
+        };
+        let delegate = FakeTool {
+            name: "delegate",
+            kind: AgentToolKind::Delegate,
+        };
+        let mut policy = controller(home.path(), cwd.path(), PermissionMode::AcceptEdits, false);
+        policy.config.allowed_tools = rules(&["remote"]);
+        assert_eq!(policy.preauthorize(&external, None), None);
+        assert_eq!(policy.preauthorize(&delegate, None), Some(true));
+        policy.config.allowed_tools = rules(&["remote_read"]);
+        assert_eq!(policy.preauthorize(&external, None), Some(true));
+        policy.config.allowed_tools.clear();
+        policy.config.permission_mode = PermissionMode::Auto;
+        assert_eq!(policy.preauthorize(&external, None), Some(true));
+        policy.config.permission_mode = PermissionMode::Default;
+        assert!(policy
+            .persist_grant(&external, &description("different key"))
+            .is_ok());
+        let mut saved = controller(home.path(), cwd.path(), PermissionMode::Default, false);
+        assert_eq!(saved.preauthorize(&external, None), Some(true));
+        saved.config.permission_mode = PermissionMode::Plan;
+        assert_eq!(saved.preauthorize(&external, None), Some(false));
+        assert_eq!(saved.preauthorize(&delegate, None), Some(true));
+        saved.config.denied_tools = rules(&["delegate", "remote_read"]);
+        assert_eq!(saved.preauthorize(&delegate, None), Some(false));
+        saved.config.permission_mode = PermissionMode::Auto;
+        assert_eq!(saved.preauthorize(&external, None), Some(false));
     }
 
     #[test]
