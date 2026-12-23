@@ -133,9 +133,10 @@ impl Endpoint {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Windows needs these to open sockets and to find PowerShell.
+        // Windows needs these to open sockets and to find PowerShell. Without its
+        // module path, PowerShell takes about 20 seconds to run its first command.
         #[cfg(windows)]
-        for name in ["SystemRoot", "PATH"] {
+        for name in ["SystemRoot", "PATH", "PSModulePath"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
