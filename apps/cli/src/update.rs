@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    future::Future,
     io::{Cursor, Read, Write},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -159,6 +160,16 @@ pub async fn check() -> Result<UpdateCheck, UpdateError> {
 /// missing, expired, or corrupt cache triggers a fresh check whose result is
 /// written back best effort; a failed write never fails the check.
 pub async fn check_cached(home: &Path, ttl: Duration) -> Result<UpdateCheck, UpdateError> {
+    check_cached_with(home, ttl, fetch_latest_version()).await
+}
+
+/// [`check_cached`] with the release lookup supplied by the caller. `fetch` is
+/// only awaited when the cache cannot answer.
+async fn check_cached_with(
+    home: &Path,
+    ttl: Duration,
+    fetch: impl Future<Output = Result<Version, UpdateError>>,
+) -> Result<UpdateCheck, UpdateError> {
     if let Err(error) = platform_target(std::env::consts::OS, std::env::consts::ARCH) {
         return Err(error);
     }
@@ -173,7 +184,7 @@ pub async fn check_cached(home: &Path, ttl: Duration) -> Result<UpdateCheck, Upd
             return Ok(classify_update(current, latest));
         }
     }
-    let latest = match fetch_latest_version().await {
+    let latest = match fetch.await {
         Ok(latest) => latest,
         Err(error) => return Err(error),
     };
@@ -755,17 +766,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_cached_answers_from_a_fresh_cache_without_the_network() {
+    async fn check_cached_answers_from_a_fresh_cache_without_fetching() {
         let home = ok(tempfile::tempdir(), "tempdir");
         let cache_path = home.path().join(UPDATE_CHECK_CACHE);
+        let ttl = Duration::from_secs(3600);
         let current = ok(current_version(), "current version");
         let newer = Version::new(current.major + 1, 0, 0);
         write_update_cache(&cache_path, unix_now_secs(), &newer);
+        let fetch = async { panic!("a fresh cache must not fetch") };
         assert_eq!(
-            ok(
-                check_cached(home.path(), Duration::from_secs(3600)).await,
-                "check"
-            ),
+            ok(check_cached_with(home.path(), ttl, fetch).await, "check"),
             UpdateCheck::Available {
                 current: current.clone(),
                 latest: newer,
@@ -773,12 +783,41 @@ mod tests {
         );
 
         write_update_cache(&cache_path, unix_now_secs(), &Version::new(0, 0, 1));
+        let fetch = async { panic!("a fresh cache must not fetch") };
+        assert_eq!(
+            ok(check_cached_with(home.path(), ttl, fetch).await, "check"),
+            UpdateCheck::Current { version: current }
+        );
+    }
+
+    #[tokio::test]
+    async fn check_cached_refetches_and_rewrites_an_expired_cache() {
+        let home = ok(tempfile::tempdir(), "tempdir");
+        let cache_path = home.path().join(UPDATE_CHECK_CACHE);
+        let ttl = Duration::from_secs(3600);
+        let current = ok(current_version(), "current version");
+        let newer = Version::new(current.major + 1, 0, 0);
+        write_update_cache(&cache_path, unix_now_secs() - 7200, &Version::new(0, 0, 1));
+
+        // A failed fetch is reported and leaves the old record in place.
+        let failed = async { Err(UpdateError::InvalidRelease("offline".into())) };
+        assert!(check_cached_with(home.path(), ttl, failed).await.is_err());
+
+        let fetched = newer.clone();
         assert_eq!(
             ok(
-                check_cached(home.path(), Duration::from_secs(3600)).await,
+                check_cached_with(home.path(), ttl, async { Ok(fetched) }).await,
                 "check"
             ),
-            UpdateCheck::Current { version: current }
+            UpdateCheck::Available {
+                current,
+                latest: newer.clone(),
+            }
+        );
+        let raw = ok(fs::read(&cache_path), "read cache");
+        assert_eq!(
+            fresh_cached_version(&raw, unix_now_secs(), ttl),
+            Some(newer)
         );
     }
 }

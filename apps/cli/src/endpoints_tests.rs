@@ -303,12 +303,34 @@ async fn retry_and_terminal_failures() {
     assert!(matches!(events.as_slice(),[Event::Delta{text},Event::Done{..}] if text=="ok"));
     server.next().await;
     server.next().await;
+    // A 503 that does not report an unknown outcome is still retried.
+    let busy = r#"{"error":{"code":"other","message":"fixture-value"}}"#;
+    let mut server =
+        Server::new(vec![response(503, "Retry-After: 0\r\n", busy), ok(SUCCESS)]).await;
+    checked(run(&client(config(&server.url, "", "")), request()).await);
+    server.next().await;
+    server.next().await;
+    let gateway = |status, code: &str| {
+        let body = json!({"error":{"code":code,"message":"fixture-value"}});
+        response(status, "Retry-After: 0\r\n", &body.to_string())
+    };
     for (reply, code) in [
         (
             response(400, "", "context_length_exceeded"),
             "context_length_exceeded",
         ),
         (response(401, "", "fixture-value"), "endpoint_auth"),
+        (gateway(401, "unauthorized"), "endpoint_auth"),
+        (response(403, "", "fixture-value"), "endpoint_auth"),
+        (gateway(403, "other"), "endpoint_auth"),
+        (gateway(402, "ai_insufficient_credits"), "budget_exhausted"),
+        (gateway(403, "ai_daily_limit"), "budget_exhausted"),
+        (gateway(503, "ai_unavailable"), "endpoint_outcome_unknown"),
+        // A body cut off before its declared length cannot be classified.
+        (
+            "HTTP/1.1 503 Test\r\nConnection: close\r\nContent-Length: 99\r\n\r\n{".into(),
+            "endpoint_outcome_unknown",
+        ),
         (response(500, "", "fixture-value"), "endpoint_error"),
         (
             ok("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"),
@@ -336,6 +358,17 @@ async fn retry_and_terminal_failures() {
         assert_eq!(error.code, code);
         assert!(!error.retryable);
         assert!(!error.message.contains("fixture-value"));
+        // Headless mode picks the exit code from this text.
+        let exit_code = match code {
+            "endpoint_auth" => 6,
+            "budget_exhausted" => 4,
+            "context_length_exceeded" => 5,
+            _ => 1,
+        };
+        assert_eq!(
+            crate::headless::error_code(&format!("{}: {error}", error.code)),
+            exit_code
+        );
         server.next().await;
         assert!(server.requests.try_recv().is_err());
     }

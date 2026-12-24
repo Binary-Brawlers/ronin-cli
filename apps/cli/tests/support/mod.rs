@@ -95,6 +95,9 @@ impl Endpoint {
                     if let Some(status) = delta.as_u64() {
                         break (status, "application/json", "context_length_exceeded".into());
                     }
+                    if let Some(status) = delta["status"].as_u64() {
+                        break (status, "application/json", delta["body"].to_string());
+                    }
                     let finish = if delta.get("tool_calls").is_some() {
                         "tool_calls"
                     } else {

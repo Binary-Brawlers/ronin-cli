@@ -692,9 +692,38 @@ fn request_body(
     Ok(body)
 }
 
+fn outcome_unknown() -> AgentLoopError {
+    failure(
+        "endpoint_outcome_unknown",
+        "Endpoint is unavailable and the outcome is unknown: the request may have been charged. Check your usage before trying again.",
+    )
+}
+
 /// Classify provider failures without forwarding untrusted bodies that can echo credentials.
 fn provider_error(status: u16, body: &str) -> AgentLoopError {
     let text = body.to_ascii_lowercase();
+    // Only the machine-readable code is read; the endpoint's own message is never shown.
+    let json = match serde_json::from_str::<Value>(body) {
+        Ok(json) => json,
+        Err(_) => Value::Null,
+    };
+    match (status, json["error"]["code"].as_str()) {
+        // `budget_exhausted` gives headless exit code 4 and ACP's budget stop.
+        (402 | 403, Some("ai_insufficient_credits")) => {
+            return failure(
+                "budget_exhausted",
+                "The endpoint account doesn't have enough AI credits for this request. Add credits, then try again.",
+            )
+        }
+        (402 | 403, Some("ai_daily_limit")) => {
+            return failure(
+                "budget_exhausted",
+                "This request would pass the endpoint account's daily spending limit. Raise the limit, or wait until it resets at midnight UTC.",
+            )
+        }
+        (503, Some("ai_unavailable")) => return outcome_unknown(),
+        _ => {}
+    }
     match status {
         401 | 403 => failure(
             "endpoint_auth",
@@ -776,22 +805,35 @@ impl EndpointClient {
             let mut delay = Duration::from_millis(500 << retries);
             match request.send().await {
                 Ok(response) if response.status().is_success() => return Ok(response),
-                Ok(response) if retries < 3 && matches!(response.status().as_u16(), 429 | 503) => {
-                    if let Some(wait) = retry_delay(&response) {
-                        delay = wait;
-                    }
-                }
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    let body = if matches!(status, 400 | 413) {
-                        match response.text().await {
-                            Ok(text) => text,
-                            Err(_) => String::new(),
+                    // Read the header first: reading the body consumes the response.
+                    let wait = retry_delay(&response);
+                    let body = if matches!(status, 400 | 402 | 403 | 413 | 503) {
+                        // The read timeout restarts on every byte, so bound the whole body.
+                        match tokio::time::timeout(Duration::from_secs(10), response.text()).await {
+                            Ok(Ok(text)) => Some(text),
+                            _ => None,
                         }
                     } else {
-                        String::new()
+                        Some(String::new())
                     };
-                    return Err(provider_error(status, &body));
+                    let error = match body {
+                        Some(body) => provider_error(status, &body),
+                        // An unreadable 503 may be `ai_unavailable`, so it is not retried.
+                        None if status == 503 => outcome_unknown(),
+                        None => provider_error(status, ""),
+                    };
+                    // Retrying an unknown outcome could charge the same request twice.
+                    if retries == 3
+                        || !matches!(status, 429 | 503)
+                        || error.code == "endpoint_outcome_unknown"
+                    {
+                        return Err(error);
+                    }
+                    if let Some(wait) = wait {
+                        delay = wait;
+                    }
                 }
                 Err(error) if retries < 3 && error.is_connect() => {}
                 Err(_) => return Err(failure("endpoint_network", "Endpoint request failed.")),

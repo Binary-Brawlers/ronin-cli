@@ -33,7 +33,7 @@ The `codex/`, `claude/` and `opencode/` models run their own tools, so Ronin ref
 | 1 | Error |
 | 2 | Invalid flags or input |
 | 3 | Round limit reached |
-| 4 | Budget exhausted |
+| 4 | Budget exhausted, including a custom endpoint that reports [no credits or a daily spending limit](extensions.md) |
 | 5 | Stopped at the context limit |
 | 6 | Not signed in, or no usable model |
 | 7 | Completed, but at least one tool call was denied |
