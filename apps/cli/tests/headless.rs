@@ -112,6 +112,23 @@ fn stream_failures() {
     }
 }
 #[test]
+fn spending_limits_exit_as_budget_exhausted() {
+    for (status, code, advice) in [
+        (402, "ai_insufficient_credits", "Add credits"),
+        (403, "ai_daily_limit", "midnight UTC"),
+    ] {
+        let server = Endpoint::new(vec![
+            json!({"status":status,"body":{"error":{"code":code,"message":"echoed-secret"}}}),
+        ]);
+        let text = run(&server, &STREAM, 4);
+        assert!(!text.contains("echoed-secret"));
+        let lines = events(&text);
+        assert_eq!(lines[lines.len() - 1]["stop_reason"], "budget_exhausted");
+        assert!(text.contains(advice), "{text}");
+        assert_eq!(server.requests.try_iter().count(), 1);
+    }
+}
+#[test]
 fn context_continuation_preserves_cost_and_changes() {
     let server = Endpoint::new(vec![write(), json!(400), answer("summary"), answer("done")]);
     let text = run(

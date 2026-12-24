@@ -335,6 +335,22 @@ fn restart_and_replay() {
     }
 }
 #[test]
+fn spending_limit_says_what_to_do() {
+    let endpoint = Endpoint::new(vec![
+        json!({"status":403,"body":{"error":{"code":"ai_daily_limit"}}}),
+    ]);
+    let mut c = Client::start(&endpoint, false, true);
+    let s = c.new_session(endpoint.home.path());
+    c.prompt(1, &s, "work");
+    c.end(1);
+    assert!(c
+        .seen
+        .iter()
+        .any(|m| m["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("midnight UTC"))));
+}
+#[test]
 fn auth_and_images() {
     let endpoint = Endpoint::new(vec![answer("ok")]);
     let root = endpoint.home.path();

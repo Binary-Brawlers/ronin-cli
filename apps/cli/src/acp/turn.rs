@@ -170,7 +170,11 @@ impl Session {
             Err(e) if e.starts_with("refusal") || e.starts_with("content_filter") => Stopped,
             Err(e) => match crate::headless::error_code(&e) {
                 6 => return Err(Error::new(-32000, e)),
-                4 => BudgetExhausted,
+                // The error says what to do, such as adding credits.
+                4 => {
+                    self.chunk("agent_message_chunk", &format!("\n[Ronin] {e}\n"));
+                    BudgetExhausted
+                }
                 5 => ContextLimit,
                 130 => Aborted,
                 _ => return Err(failure(e)),

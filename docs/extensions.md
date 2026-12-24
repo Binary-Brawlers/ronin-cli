@@ -32,7 +32,8 @@ For CI, one endpoint can be set with environment variables only: `RONIN_ENDPOINT
 
 - Only user configuration and the environment can define endpoints. An `[endpoints]` table in a project's `ronin.toml` is ignored with a warning, and a stored key is tied to its URL, so a project cannot send your key to another host.
 - Keys are never sent over plain HTTP, except to the local machine, and redirects are not followed.
-- Requests are retried only after a failed connection, HTTP 429 or HTTP 503.
+- Requests are retried only after a failed connection, HTTP 429 or HTTP 503. A 503 with the error code `ai_unavailable` is not retried: the request may already have been charged, so check your usage before trying again.
+- A 402 or 403 with the error code `ai_insufficient_credits` or `ai_daily_limit` stops the run as budget exhausted (headless exit code 4). Add credits, raise the daily limit, or wait until it resets at midnight UTC.
 - A budget needs a known cost. If the endpoint does not report one, set both prices for the model. With an input price, Ronin estimates the prompt's cost first and stops the run if the rest of the budget can't cover it.
 
 ## MCP servers
