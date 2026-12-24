@@ -172,8 +172,9 @@ impl Session {
                 6 => return Err(Error::new(-32000, e)),
                 // The error says what to do, such as adding credits.
                 4 => {
-                    self.chunk("agent_message_chunk", &format!("\n[Ronin] {e}\n"));
-                    BudgetExhausted
+                    let advice = e.trim_start_matches("budget_exhausted: ");
+                    self.chunk("agent_message_chunk", &format!("\n[Ronin] {advice}\n"));
+                    return Ok(json!({"stopReason":"end_turn","_meta":{"budgetExhausted":true}}));
                 }
                 5 => ContextLimit,
                 130 => Aborted,

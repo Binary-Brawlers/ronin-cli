@@ -326,6 +326,11 @@ async fn retry_and_terminal_failures() {
         (gateway(402, "ai_insufficient_credits"), "budget_exhausted"),
         (gateway(403, "ai_daily_limit"), "budget_exhausted"),
         (gateway(503, "ai_unavailable"), "endpoint_outcome_unknown"),
+        // A body cut off before its declared length cannot be classified.
+        (
+            "HTTP/1.1 503 Test\r\nConnection: close\r\nContent-Length: 99\r\n\r\n{".into(),
+            "endpoint_outcome_unknown",
+        ),
         (response(500, "", "fixture-value"), "endpoint_error"),
         (
             ok("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"),

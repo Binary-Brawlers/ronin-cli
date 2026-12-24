@@ -343,12 +343,14 @@ fn spending_limit_says_what_to_do() {
     let s = c.new_session(endpoint.home.path());
     c.prompt(1, &s, "work");
     c.end(1);
-    assert!(c
+    let notices: Vec<_> = c
         .seen
         .iter()
-        .any(|m| m["params"]["update"]["content"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("midnight UTC"))));
+        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    let text = notices.concat();
+    assert!(text.contains("midnight UTC"), "{text}");
+    assert!(!text.contains("budget_exhausted") && !text.contains("Budget exhausted"));
 }
 #[test]
 fn auth_and_images() {
